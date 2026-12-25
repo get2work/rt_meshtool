@@ -130,6 +130,14 @@ namespace rt_meshtool {
 		return { result.m_changed ? message_level::good : message_level::note, text };
 	}
 
+	s_message updating_text(std::string_view tag) {
+		return { message_level::note, "Updating to " + std::string(tag) + ".." };
+	}
+
+	s_message updated_text(std::string_view tag) {
+		return { message_level::good, "Updated to " + std::string(tag) + "." };
+	}
+
 	std::string without_paths(std::string_view text) {
 		static const std::regex path(R"re((\b[A-Za-z]:[\\/]|\\\\|//|/home/|/[Uu]sers/)[^"'<>|\r\n]*)re");
 		return std::regex_replace(std::string(text), path, "(path)");

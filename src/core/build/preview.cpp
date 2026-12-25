@@ -33,9 +33,13 @@ namespace rt_meshtool {
 			c_source(fs::path mod, fs::path game) : m_mod(std::move(mod)), m_game_folder(std::move(game)) {}
 
 			s_preview draw(std::span<const uint32_t> options, uint32_t size, std::stop_token cancel) override {
+				return draw(options, size, 0.f, 0.f, cancel);
+			}
+
+			s_preview draw(std::span<const uint32_t> options, uint32_t size, float yaw, float pitch, std::stop_token cancel) override {
 				s_preview result;
 				try {
-					if (auto failure = guarded([&] { draw_into(options, std::clamp(size, smallest, largest), cancel, result); })) {
+					if (auto failure = guarded([&] { draw_into(options, std::clamp(size, smallest, largest), yaw, pitch, cancel, result); })) {
 						result = {};
 						result.m_problems.push_back(std::move(*failure));
 					}
@@ -143,7 +147,7 @@ namespace rt_meshtool {
 				return known->second ? &*known->second : nullptr;
 			}
 
-			void draw_into(std::span<const uint32_t> options, uint32_t size, std::stop_token cancel, s_preview& result) {
+			void draw_into(std::span<const uint32_t> options, uint32_t size, float yaw, float pitch, std::stop_token cancel, s_preview& result) {
 				s_problem problem;
 				auto mod = read_mod(m_mod, options, cancel, problem, &m_cache);
 				if (cancel.stop_requested())
@@ -155,50 +159,55 @@ namespace rt_meshtool {
 				if (!m_opened)
 					open(*mod, cancel);
 
-				std::vector<s_figure_shape> own;
-				own.reserve(m_replaced.size());
-				std::vector<const s_figure_shape*> shapes;
-				const auto picture_of = [&](uint32_t bundle) {
-					return bundle && bundle == m_face_bundle && !mod->m_face_diffuse.empty() ? mod_picture(mod->m_face_diffuse) : game_picture(bundle);
-				};
-				for (const auto& renderer : m_prefab.m_renderers) {
-					const auto replaced = std::ranges::find(m_replaced, &renderer, &s_replaced::m_renderer);
-					if (replaced == m_replaced.end()) {
-						if (!renderer.m_shown)
+				// the assembled figure is kept for the next angle: a turn is then only the raster
+				const std::vector<uint32_t> chosen(options.begin(), options.end());
+				if (!m_assembled || m_assembled->m_options != chosen) {
+					std::vector<s_figure_shape> own;
+					own.reserve(m_replaced.size());
+					std::vector<const s_figure_shape*> shapes;
+					const auto picture_of = [&](uint32_t bundle) {
+						return bundle && bundle == m_face_bundle && !mod->m_face_diffuse.empty() ? mod_picture(mod->m_face_diffuse) : game_picture(bundle);
+					};
+					for (const auto& renderer : m_prefab.m_renderers) {
+						const auto replaced = std::ranges::find(m_replaced, &renderer, &s_replaced::m_renderer);
+						if (replaced == m_replaced.end()) {
+							if (!renderer.m_shown)
+								continue;
+							if (const auto* const shape = game_shape_of(renderer)) {
+								for (auto& piece : m_game_shapes.at(&renderer)->m_pieces)
+									piece.m_picture = picture_of(piece.m_bundle);
+								shapes.push_back(shape);
+							}
 							continue;
-						if (const auto* const shape = game_shape_of(renderer)) {
-							for (auto& piece : m_game_shapes.at(&renderer)->m_pieces)
-								piece.m_picture = picture_of(piece.m_bundle);
-							shapes.push_back(shape);
 						}
-						continue;
-					}
-					const auto mesh = std::ranges::find(mod->m_meshes, replaced->m_name, &s_mod_mesh::m_name);
-					if (mesh == mod->m_meshes.end())
-						continue;
-					const auto drawn = drawn_mesh(*mesh, replaced->m_first_indices, problem);
-					if (!drawn)
-						throw s_refused{ problem };
-					auto& shape = own.emplace_back(mod_shape(*drawn, replaced->m_materials));
-					size_t piece = 0;
-					for (const auto& sub_mesh : drawn->m_sub_meshes) {
-						if (sub_mesh.m_indices.empty())
+						const auto mesh = std::ranges::find(mod->m_meshes, replaced->m_name, &s_mod_mesh::m_name);
+						if (mesh == mod->m_meshes.end())
 							continue;
-						const auto& file = sub_mesh.m_textures[static_cast<size_t>(texture_kind::diffuse)];
-						auto& each = shape.m_pieces[piece++];
-						each.m_picture = file.empty() ? picture_of(each.m_bundle) : mod_picture(file);
+						const auto drawn = drawn_mesh(*mesh, replaced->m_first_indices, problem);
+						if (!drawn)
+							throw s_refused{ problem };
+						auto& shape = own.emplace_back(mod_shape(*drawn, replaced->m_materials));
+						size_t piece = 0;
+						for (const auto& sub_mesh : drawn->m_sub_meshes) {
+							if (sub_mesh.m_indices.empty())
+								continue;
+							const auto& file = sub_mesh.m_textures[static_cast<size_t>(texture_kind::diffuse)];
+							auto& each = shape.m_pieces[piece++];
+							each.m_picture = file.empty() ? picture_of(each.m_bundle) : mod_picture(file);
+						}
+						shapes.push_back(&shape);
 					}
-					shapes.push_back(&shape);
+					m_assembled = { chosen, std::move(own), std::move(shapes), mod->m_warnings };
 				}
 				if (cancel.stop_requested())
 					throw s_cancelled{};
-				const auto image = draw_shapes(shapes, size);
+				const auto image = draw_shapes(m_assembled->m_shapes, size, yaw, pitch);
 				result.m_width = image.m_width;
 				result.m_height = image.m_height;
 				result.m_rgba.resize(image.m_pixels.size() * 4);
 				std::memcpy(result.m_rgba.data(), image.m_pixels.data(), result.m_rgba.size());
 				result.m_problems = m_warnings;
-				result.m_problems.insert(result.m_problems.end(), mod->m_warnings.begin(), mod->m_warnings.end());
+				result.m_problems.insert(result.m_problems.end(), m_assembled->m_warnings.begin(), m_assembled->m_warnings.end());
 			}
 
 			const fs::path m_mod, m_game_folder;
@@ -212,6 +221,15 @@ namespace rt_meshtool {
 			std::map<fs::path, s_image> m_mod_pictures;
 			std::map<uint32_t, s_image> m_game_pictures;
 			std::map<const s_renderer*, std::optional<s_figure_shape>> m_game_shapes;
+
+			// the figure of the options last drawn, so that another angle is only the raster
+			struct s_assembled {
+				std::vector<uint32_t> m_options;
+				std::vector<s_figure_shape> m_own;
+				std::vector<const s_figure_shape*> m_shapes; // into m_own and m_game_shapes
+				std::vector<s_problem> m_warnings;
+			};
+			std::optional<s_assembled> m_assembled;
 		};
 	}
 
@@ -220,6 +238,6 @@ namespace rt_meshtool {
 	}
 
 	s_preview preview(const s_preview_request& request, std::stop_token cancel) {
-		return open_preview(request.m_mod, request.m_game)->draw(request.m_options, request.m_size, cancel);
+		return open_preview(request.m_mod, request.m_game)->draw(request.m_options, request.m_size, request.m_yaw, request.m_pitch, cancel);
 	}
 }

@@ -2,6 +2,9 @@
 // the mod that was read: its picture, its choices as cards, and what a conversion left out
 #include "app/page.h"
 
+#include <flashgui.h>
+#include <flashgui/input.h>
+
 #include <algorithm>
 #include <cmath>
 
@@ -12,6 +15,13 @@ static constexpr float name_width = 100.f;    // as in page.cpp
 static constexpr float guessed_width = 700.f; // of a group's content, before it was measured once
 static constexpr int most_cards = 5;          // in one line: a row has eight tracks
 static constexpr size_t shown_notes = 3;
+
+static constexpr float turn_per_pixel = 0.6f; // degrees of yaw for one pixel of drag
+static constexpr float pitch_per_pixel = 0.4f;
+static constexpr float most_pitch = 35.f;     // degrees either way
+static constexpr float spin_speed = 15.f;     // degrees a second on its own
+static constexpr float spin_step = 3.f;       // degrees, one render
+static constexpr float resume_after = 2.5f;   // seconds of idle before it turns on its own
 
 // a row has to know its tracks before its first child
 static c_ui_scope card_row(c_ui_context& ui, c_ui_key key, int cards, float card, float picture) {
@@ -34,12 +44,57 @@ void c_page::draw_choices() {
 	const int per_line = std::clamp(static_cast<int>((width - name_width - picture_side - 2.f * gap) / (card + gap)), 1, most_cards);
 	auto& options = m_form->m_options;
 	const size_t count = (std::min)(found.m_variants.size(), options.size());
+	const bool previews = m_previews && m_previews->available();
+
+	// turn the large preview: a drag on it, or slowly on its own while idle
+	const auto now = std::chrono::steady_clock::now();
+	const float seconds = m_last_turn.time_since_epoch().count() ? std::chrono::duration<float>(now - m_last_turn).count() : 0.f;
+	m_last_turn = now;
+	const auto& mouse = fgui::input.state();
+	if (m_dragging && !mouse.mouse_down[0]) {
+		m_dragging = false;
+		m_idle = 0.f;
+	}
+	if (m_dragging) {
+		const float scale = m_ui->renderer().dpi_scale();
+		m_yaw += static_cast<float>(mouse.mouse_delta.x) * turn_per_pixel / scale;
+		m_pitch = std::clamp(m_pitch - static_cast<float>(mouse.mouse_delta.y) * pitch_per_pixel / scale, -most_pitch, most_pitch);
+		m_idle = 0.f;
+	} else {
+		m_idle += seconds;
+	}
+	const bool was_visible = m_preview_visible;
+	m_preview_visible = false;
+	m_turn_after = -1.f;
+	const bool alive = previews && was_visible && fgui::window->state().m_focused && m_open == dialog::none && !m_status->locked();
+	if (alive && !m_dragging) {
+		if (m_idle >= resume_after) {
+			m_yaw += spin_speed * (std::min)(seconds, 1.f);
+			m_turn_after = spin_step / spin_speed;
+		} else {
+			m_turn_after = resume_after - m_idle;
+		}
+	}
 
 	// the large one first, the worker draws in the order of asking
 	c_preview_pictures::s_shown large;
-	const bool previews = m_previews && m_previews->available();
-	if (previews)
-		large = m_previews->get(options, picture_side);
+	if (previews) {
+		if (m_large_serial != m_status->m_mod_serial) {
+			m_large_serial = m_status->m_mod_serial;
+			m_large_kept = false;
+		}
+		large = m_previews->get(options, picture_side, m_yaw, m_pitch);
+		if (large.m_image) {
+			m_large_options.assign(options.begin(), options.end());
+			m_large_yaw = m_yaw;
+			m_large_pitch = m_pitch;
+			m_large_kept = true;
+		} else if (!large.m_failed && m_large_kept) {
+			const auto kept = m_previews->get(m_large_options, picture_side, m_large_yaw, m_large_pitch);
+			if (kept.m_image)
+				large.m_image = kept.m_image; // the last picture stays while the next angle is drawn
+		}
+	}
 
 	s_rectf picture{};
 	float bottom = 0.f;
@@ -48,6 +103,10 @@ void c_page::draw_choices() {
 		if (picture.empty())
 			picture = s_rectf::from_extent({ item.m_bounds.m_left, item.m_bounds.m_top }, { picture_side, picture_side });
 		bottom = item.m_bounds.m_bottom;
+		if (item.m_visible)
+			m_preview_visible = true;
+		if (item.m_active && mouse.mouse_down[0])
+			m_dragging = true;
 	};
 
 	if (const auto row = m_ui->row("character", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::content(), s_ui_track::flex(), s_ui_track::fixed(picture_side) })) {
@@ -118,7 +177,11 @@ void c_page::draw_choices() {
 	if (!picture.empty() && bottom + gap < picture.m_bottom) {
 		const auto row = m_ui->row("below picture", { s_ui_track::flex(), s_ui_track::fixed(picture_side) });
 		m_ui->space(0.f);
-		m_ui->item("rest", ui_role::none, { picture_side, picture.m_bottom - bottom - metrics.m_row_gap });
+		const auto rest = m_ui->item("rest", ui_role::none, { picture_side, picture.m_bottom - bottom - metrics.m_row_gap });
+		if (rest.m_visible)
+			m_preview_visible = true;
+		if (rest.m_active && mouse.mouse_down[0])
+			m_dragging = true;
 	}
 	if (!picture.empty())
 		m_widgets->picture_plate(picture, large.m_image, previews && !large.m_failed, previews ? std::string_view(large.m_text) : "No preview in this version.");

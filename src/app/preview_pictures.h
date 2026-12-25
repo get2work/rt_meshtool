@@ -48,6 +48,7 @@ public:
 	* @brief Asks for it in this frame. The first asked is drawn first.
 	*/
 	s_shown get(const std::vector<int>& options, float side);
+	s_shown get(const std::vector<int>& options, float side, float yaw, float pitch); // degrees, quantized to 3
 
 	void end_frame(); // hands what was asked for to the worker
 	bool available() const { return m_open != nullptr; }
@@ -57,6 +58,7 @@ private:
 		std::string m_key;
 		std::vector<uint32_t> m_options;
 		uint32_t m_pixels = 0;
+		float m_yaw = 0.f, m_pitch = 0.f;
 	};
 	struct s_done {
 		uint32_t m_serial = 0;
@@ -94,6 +96,7 @@ private:
 		std::vector<s_job> m_jobs;
 	} m_wanted;
 	std::vector<s_done> m_done;
+	uint32_t m_forget = 0;        // one more when an entry was evicted: the worker may draw its key again
 	std::string m_drawing;          // key of the picture on the worker
 	std::stop_source m_stop_drawing;
 

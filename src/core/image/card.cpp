@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numbers>
 
 #include "core/image/parallel.h"
 #include "core/image/srgb.h"
 
-// only + - * / and square roots below: they give the same bits on every processor
+// only + - * / and square roots in the straight view: they give the same bits on every processor.
+// the turned view at the bottom also uses sine and cosine, it is not for the byte comparisons
 #pragma fp_contract (off)
 
 namespace rt_meshtool {
@@ -99,6 +101,12 @@ namespace rt_meshtool {
 				collect(parts);
 			}
 
+			// a framing of its own, for the turned view: the same extent at every yaw
+			c_figure(std::span<const s_card_part> parts, uint32_t side, double extent, double center_x, double center_y)
+				: m_side(side), m_canvas(side * samples), m_extent(extent), m_center_x(center_x), m_center_y(center_y) {
+				collect(parts);
+			}
+
 			s_image draw() const {
 				s_image card{ m_side, m_side, {} };
 				card.m_pixels.resize(size_t{ m_side } * m_side);
@@ -124,12 +132,13 @@ namespace rt_meshtool {
 								high[axis] = (std::max)(high[axis], static_cast<double>(part.m_positions[each][axis]));
 							}
 					}
-				const double size = m_triangles.empty() ? 0. : (std::max)(high[0] - low[0], high[1] - low[1]);
+				const double size = m_extent > 0. ? m_extent : m_triangles.empty() ? 0. : (std::max)(high[0] - low[0], high[1] - low[1]);
 				if (size < 1e-6) {
 					m_triangles.clear();
 					return;
 				}
-				m_view = { (low[0] + high[0]) / 2., (low[1] + high[1]) / 2., m_canvas * (1. - 2. * border) / size, m_canvas / 2. };
+				m_view = { m_extent > 0. ? m_center_x : (low[0] + high[0]) / 2., m_extent > 0. ? m_center_y : (low[1] + high[1]) / 2.,
+					m_canvas * (1. - 2. * border) / size, m_canvas / 2. };
 
 				uint64_t work = 0;
 				for (size_t i = 0; i < m_triangles.size(); ++i) {
@@ -238,11 +247,65 @@ namespace rt_meshtool {
 			uint32_t m_side, m_canvas;
 			std::vector<s_triangle> m_triangles;
 			s_view m_view;
+			double m_extent = 0., m_center_x = 0., m_center_y = 0.; // 0: the framing is computed from the parts
 		};
 	}
 
 	s_image draw_card(std::span<const s_card_part> parts, uint32_t side) {
 		side = (std::min)((std::max)(side, 1u), 4096u);
 		return c_figure(parts, side).draw();
+	}
+
+	s_image draw_card(std::span<const s_card_part> parts, uint32_t side, float yaw, float pitch) {
+		side = (std::min)((std::max)(side, 1u), 4096u);
+		if (yaw == 0.f && pitch == 0.f)
+			return c_figure(parts, side).draw();
+		constexpr double pi = std::numbers::pi;
+		const double ya = static_cast<double>(yaw) * pi / 180., pa = static_cast<double>(std::clamp(pitch, -60.f, 60.f)) * pi / 180.;
+		const double cy = std::cos(ya), sy = std::sin(ya), cp = std::cos(pa), sp = std::sin(pa);
+
+		// the bounds in the figure's own space, over the corners that are drawn
+		double low[3]{ largest_coordinate, largest_coordinate, largest_coordinate }, high[3]{ -largest_coordinate, -largest_coordinate, -largest_coordinate };
+		for (const auto& part : parts)
+			for (size_t i = 0; i + 2 < part.m_indices.size(); i += 3)
+				for (size_t k = 0; k < 3; ++k) {
+					const uint32_t index = part.m_indices[i + k];
+					if (index >= part.m_positions.size() || !is_usable(part.m_positions[index]))
+						continue;
+					for (size_t axis = 0; axis < 3; ++axis) {
+						low[axis] = (std::min)(low[axis], static_cast<double>(part.m_positions[index][axis]));
+						high[axis] = (std::max)(high[axis], static_cast<double>(part.m_positions[index][axis]));
+					}
+				}
+		const double center[3]{ (low[0] + high[0]) / 2., (low[1] + high[1]) / 2., (low[2] + high[2]) / 2. };
+		const double across = (std::max)(high[0] - low[0], high[2] - low[2]); // the same at every yaw
+		const double upright = (high[1] - low[1]) * std::abs(cp) + across * std::abs(sp);
+		const double extent = (std::max)({ across, upright, 1e-6 });
+
+		const auto turn = [&](const std::array<float, 3>& a) {
+			const double x = static_cast<double>(a[0]) - center[0], y = static_cast<double>(a[1]) - center[1], z = static_cast<double>(a[2]) - center[2];
+			const double x1 = x * cy + z * sy, z1 = z * cy - x * sy;
+			return std::array<float, 3>{ static_cast<float>(x1), static_cast<float>(y * cp - z1 * sp), static_cast<float>(y * sp + z1 * cp) };
+		};
+		size_t total = 0, total_normals = 0;
+		for (const auto& part : parts) {
+			total += part.m_positions.size();
+			total_normals += part.m_normals.size();
+		}
+		std::vector<std::array<float, 3>> positions, normals;
+		positions.reserve(total);
+		normals.reserve(total_normals);
+		std::vector<s_card_part> turned;
+		turned.reserve(parts.size());
+		for (const auto& part : parts) {
+			const size_t first = positions.size(), first_normal = normals.size();
+			for (const auto& a : part.m_positions)
+				positions.push_back(turn(a));
+			for (const auto& a : part.m_normals)
+				normals.push_back(turn(a));
+			turned.push_back({ std::span(positions).subspan(first, part.m_positions.size()), std::span(normals).subspan(first_normal, part.m_normals.size()),
+				part.m_uvs, part.m_indices, part.m_picture });
+		}
+		return c_figure(turned, side, extent, 0., 0.).draw();
 	}
 }

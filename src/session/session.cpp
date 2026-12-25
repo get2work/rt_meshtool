@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "session/session.h"
 
+#include <Windows.h>
+
 #include <algorithm>
 #include <system_error>
 
+#include "core/version.h"
 #include "session/texts.h"
 #include "system/files.h"
+#include "system/update.h"
 
 namespace fs = std::filesystem;
 
@@ -31,29 +35,43 @@ namespace rt_meshtool {
 		return found == problems.end() ? nullptr : &*found;
 	}
 
-	c_session::c_session(s_converter converter, const fs::path& start) : m_converter(std::move(converter)) {
+	c_session::c_session(s_converter converter, const fs::path& start, bool self_update, std::string_view updated)
+		: m_converter(std::move(converter)), m_self_update(self_update) {
 		const auto found = find_scripts_folder(start);
 		m_status.m_outside = !found;
 		take_games();
 		if (found)
 			take_scripts(*found);
 		find_reason();
+		if (m_self_update) {
+			m_status.m_update_shown = true;
+			if (!updated.empty())
+				m_status.m_update_message = updated_text(updated);
+			start_update();
+		}
 	}
 
 	c_session::~c_session() {
 		m_worker.cancel();
+		m_update_worker.cancel();
 		while (m_worker.busy() && !m_worker.poll())
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		while (m_update_worker.busy() && !m_update_worker.poll())
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		drop_blocked();
 	}
 
 	void c_session::update() {
 		m_worker.poll();
+		m_update_worker.poll();
 		if (m_status.m_convert_state == convert_state::running)
 			m_status.m_progress = m_worker.progress();
 		if (!m_next_mod.empty() && !m_worker.busy())
 			open_mod(std::exchange(m_next_mod, {}));
 		find_reason();
+		// a running conversion or an open question is not interrupted for an update
+		if (!m_update_tag.empty() && m_status.m_update_check && !m_status.m_update_restart && !m_worker.busy() && !m_status.locked() && !m_status.m_ask_replace)
+			apply_update();
 	}
 
 	// folders ---------------------------------------------------------------------------------------------------------
@@ -66,6 +84,16 @@ namespace rt_meshtool {
 		m_status.m_remove_blocked = false;
 		m_status.m_library_message = {};
 		list();
+		if (m_self_update) {
+			m_status.m_update_check = update_enabled(m_status.m_scripts.m_path);
+			if (!m_status.m_update_check) {
+				m_update_worker.cancel();
+				if (!m_update_tag.empty()) {
+					m_update_tag.clear();
+					m_status.m_update_message = {};
+				}
+			}
+		}
 	}
 
 	void c_session::choose_scripts(const fs::path& folder) {
@@ -565,6 +593,7 @@ namespace rt_meshtool {
 	}
 
 	void c_session::cancel() {
+		m_update_worker.cancel(); // closing must not wait for the network
 		if (m_status.m_convert_state == convert_state::running) {
 			m_status.m_convert_state = convert_state::stopping;
 			m_worker.cancel();
@@ -587,5 +616,78 @@ namespace rt_meshtool {
 		if (m_status.m_game_state != game_state::wrong_folder)
 			take_games();
 		list();
+	}
+
+	// update ----------------------------------------------------------------------------------------------------------
+
+	void c_session::start_update() {
+		if (!m_self_update || !m_status.m_update_check || !m_update_tag.empty() || m_update_worker.busy())
+			return;
+		const auto exe = program_path();
+		if (exe.empty())
+			return;
+		m_update_worker.start([this, exe](std::stop_token cancel) -> c_worker::finish {
+			// the old exe of an update can still be running for a moment after the restart
+			for (int i = 0; i < 8 && !cancel.stop_requested(); ++i) {
+				tidy_program(exe);
+				std::error_code ignored;
+				if (!fs::exists(old_program(exe), ignored) && !fs::exists(new_program(exe), ignored))
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			}
+			auto found = fetch_update(exe, version(), cancel);
+			return [this, found = std::move(found)] {
+				if (!found)
+					return;
+				if (m_status.m_update_check) {
+					m_update_tag = found->m_tag;
+					m_status.m_update_message = updating_text(found->m_tag);
+				} else {
+					std::error_code ignored;
+					fs::remove(found->m_file, ignored); // the checkbox went off meanwhile
+				}
+			};
+		}, [] {});
+	}
+
+	void c_session::apply_update() {
+		const auto exe = program_path();
+		const auto tag = std::exchange(m_update_tag, std::string());
+		if (!swap_program(exe)) {
+			std::error_code ignored;
+			fs::remove(new_program(exe), ignored);
+			m_status.m_update_message = {};
+			return;
+		}
+		auto args = relaunch_arguments(GetCommandLineW());
+		if (!args.empty())
+			args += L' ';
+		args += L"--updated " + from_utf8(tag);
+		if (relaunch(exe, args)) {
+			m_status.m_update_restart = true;
+			return;
+		}
+		// the new one did not start: put the old one back where it was
+		std::error_code ignored;
+		fs::rename(exe, new_program(exe), ignored);
+		fs::rename(old_program(exe), exe, ignored);
+		m_status.m_update_message = {};
+	}
+
+	void c_session::toggle_update() {
+		m_status.m_update_check = !m_status.m_update_check;
+		if (m_status.m_scripts.m_state == folder_state::good)
+			set_update_enabled(m_status.m_scripts.m_path, m_status.m_update_check);
+		if (m_status.m_update_check) {
+			start_update();
+			return;
+		}
+		m_update_worker.cancel();
+		if (!m_update_tag.empty()) {
+			std::error_code ignored;
+			fs::remove(new_program(program_path()), ignored);
+			m_update_tag.clear();
+			m_status.m_update_message = {};
+		}
 	}
 }

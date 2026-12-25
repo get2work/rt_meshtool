@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <numbers>
 #include <thread>
 
 #include "core/version.h"
@@ -144,6 +145,17 @@ namespace {
 		explicit c_pretended_source(std::string mod) : m_mod(std::move(mod)) {}
 
 		s_preview draw(std::span<const uint32_t> options, uint32_t size, std::stop_token cancel) override {
+			return draw_turned(options, size, cancel, 1.f);
+		}
+
+		s_preview draw(std::span<const uint32_t> options, uint32_t size, float yaw, float, std::stop_token cancel) override {
+			// a flat figure turning: narrower toward the side, the same pixels at yaw 0
+			const float width = (std::max)(std::abs(std::cos(yaw * std::numbers::pi_v<float> / 180.f)), 0.12f);
+			return draw_turned(options, size, cancel, width);
+		}
+
+	private:
+		s_preview draw_turned(std::span<const uint32_t> options, uint32_t size, std::stop_token cancel, float width) {
 			for (int waited = 0; waited < (m_first ? 900 : 160); waited += 20) {
 				if (cancel.stop_requested())
 					return {};
@@ -164,7 +176,7 @@ namespace {
 			result.m_rgba.assign(size_t{ size } * size * 4, 0);
 			for (uint32_t y = 0; y < size; ++y)
 				for (uint32_t x = 0; x < size; ++x) {
-					const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(size) - 0.5f, v = (static_cast<float>(y) + 0.5f) / static_cast<float>(size);
+					const float u = ((static_cast<float>(x) + 0.5f) / static_cast<float>(size) - 0.5f) / width, v = (static_cast<float>(y) + 0.5f) / static_cast<float>(size);
 					const float head = u * u + (v - 0.2f) * (v - 0.2f);
 					const bool hair_part = head < 0.012f && v < 0.2f + 0.1f * hair && (v < 0.18f || std::abs(u) > 0.07f);
 					const bool body = v > 0.3f && v < 0.92f && std::abs(u) < 0.08f + 0.18f * (v - 0.3f);
@@ -179,7 +191,6 @@ namespace {
 			return result;
 		}
 
-	private:
 		std::string m_mod;
 		bool m_first = true;
 	};

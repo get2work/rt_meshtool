@@ -85,6 +85,11 @@ namespace rt_meshtool {
 		bool m_remove_blocked = false; // the model that m_models_message is about can be tried again
 		s_message m_library_message; // the library that the script opens, after a conversion or a removal
 
+		bool m_update_shown = false;   // the real app offers the checkbox, the demo does not update itself
+		bool m_update_check = true;    // kept in rt_meshtool.cfg in the scripts folder
+		s_message m_update_message;    // "Updating to .." / "Updated to .."
+		bool m_update_restart = false; // the new exe was started, this one goes
+
 		// the folders, the mod and the list stay as they are meanwhile
 		bool locked() const {
 			return m_convert_state == convert_state::running || m_convert_state == convert_state::stopping ||
@@ -110,6 +115,7 @@ namespace rt_meshtool {
 		copy_details,
 		remove, convert_again, // m_index of s_status::m_models
 		remove_again,
+		toggle_update, // the check for updates checkbox
 		stop_and_close, stay
 	};
 

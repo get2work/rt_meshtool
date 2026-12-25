@@ -140,6 +140,16 @@ void c_page::draw_folders() {
 	if (game && m_status->m_game_state == game_state::wrong_folder) // "this folder" would be the one above
 		text.m_text = "GenshinImpact.exe is not in the folder you chose. The one above stays.";
 	message_row("game text", text);
+
+	if (m_status->m_update_shown) {
+		if (const auto row = m_ui->row("update", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+			name_cell("Updates");
+			bool check = m_status->m_update_check;
+			if (m_ui->checkbox("check", "Check for updates when the program starts", check).m_changed && check != m_status->m_update_check)
+				answer(action::toggle_update);
+		}
+		message_row("update text", m_status->m_update_message);
+	}
 }
 
 // mod -------------------------------------------------------------------------------------------------------------

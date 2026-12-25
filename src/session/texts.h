@@ -35,6 +35,9 @@ namespace rt_meshtool {
 	*/
 	s_message library_message(const s_library_result& result);
 
+	s_message updating_text(std::string_view tag); // the verified new version is put in place
+	s_message updated_text(std::string_view tag);  // at the first start of the new one
+
 	/*
 	* @brief For somebody who helps. Everything that looks like a path is taken out, whoever wrote it.
 	*/

@@ -14,6 +14,8 @@ struct s_window_options {
 	rt_meshtool::s_converter m_converter;
 	std::filesystem::path m_start; // where to look for the scripts folder
 	std::filesystem::path m_mod;   // opened at once, can be empty
+	bool m_self_update = false;    // the real app checks for a newer release at its start, the demo leaves this off
+	std::string m_updated;         // "vX.Y.Z" it was just updated to, shown once
 
 	// for the demo, rt_meshtool.exe leaves these alone
 	float m_scale = 0.f; // instead of that of the monitor

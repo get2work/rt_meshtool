@@ -53,11 +53,19 @@ namespace rt_meshtool {
 		return shape;
 	}
 
-	s_image draw_shapes(std::span<const s_figure_shape* const> shapes, uint32_t side) {
+	static std::vector<s_card_part> parts_of(std::span<const s_figure_shape* const> shapes) {
 		std::vector<s_card_part> parts;
 		for (const auto* const shape : shapes)
 			for (const auto& piece : shape->m_pieces)
 				parts.push_back({ shape->m_positions, shape->m_normals, shape->m_uvs, piece.m_indices, piece.m_picture && !piece.m_picture->m_pixels.empty() ? piece.m_picture : nullptr });
-		return draw_card(parts, side);
+		return parts;
+	}
+
+	s_image draw_shapes(std::span<const s_figure_shape* const> shapes, uint32_t side) {
+		return draw_card(parts_of(shapes), side);
+	}
+
+	s_image draw_shapes(std::span<const s_figure_shape* const> shapes, uint32_t side, float yaw, float pitch) {
+		return draw_card(parts_of(shapes), side, yaw, pitch);
 	}
 }

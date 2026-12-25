@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "session/converter.h"
@@ -20,8 +21,10 @@ namespace rt_meshtool {
 	public:
 		/*
 		* @param start - where to look for the scripts folder first: the folder of the program.
+		* @param self_update - the real app checks for a newer release at its start, the demo does not.
+		* @param updated - "vX.Y.Z" it was just updated to, shown once.
 		*/
-		c_session(s_converter converter, const std::filesystem::path& start);
+		c_session(s_converter converter, const std::filesystem::path& start, bool self_update = false, std::string_view updated = {});
 		~c_session();
 
 		void set_wake(std::function<void()> wake) { m_worker.set_wake(std::move(wake)); }
@@ -52,6 +55,7 @@ namespace rt_meshtool {
 		void convert_again(int index);
 
 		void refresh(); // the user was in another program meanwhile
+		void toggle_update(); // the check for updates checkbox
 		bool busy() const { return m_worker.busy(); }
 
 	private:
@@ -70,14 +74,18 @@ namespace rt_meshtool {
 		void drop_blocked();
 		void find_reason();
 		void read_waiting_mod();
+		void start_update();
+		void apply_update(); // the verified new exe is in place, this one goes
 
 		const s_game* game() const;
 		std::filesystem::path models() const { return models_folder(m_status.m_scripts.m_path); }
 		std::string drive() const;
 
 		const s_converter m_converter;
+		const bool m_self_update;
 		s_status m_status;
 		s_form m_form;
+		std::string m_update_tag; // of the verified new exe, empty: none
 
 		std::optional<s_game> m_added_game;        // by hand
 		uint32_t m_mod_serial = 0;                 // of the mod that was opened last
@@ -98,6 +106,7 @@ namespace rt_meshtool {
 		};
 		std::map<std::filesystem::path, s_source> m_sources; // of the models converted since the start. written nowhere
 
+		c_worker m_update_worker; // its own thread: the check must not hold up the reading of a mod
 		c_worker m_worker; // the last member, its job can use all others
 	};
 }

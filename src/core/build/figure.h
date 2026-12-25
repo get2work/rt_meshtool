@@ -30,4 +30,5 @@ namespace rt_meshtool {
 	s_figure_shape mod_shape(const s_drawn_mesh& drawn, std::span<const s_material> materials); // one material for each sub-mesh
 
 	s_image draw_shapes(std::span<const s_figure_shape* const> shapes, uint32_t side);
+	s_image draw_shapes(std::span<const s_figure_shape* const> shapes, uint32_t side, float yaw, float pitch); // degrees, as draw_card
 }

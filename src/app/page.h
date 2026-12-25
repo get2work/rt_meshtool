@@ -2,8 +2,10 @@
 #pragma once
 #include <flashgui/ui.h>
 
+#include <chrono>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "app/preview_pictures.h"
 #include "app/widgets.h"
@@ -27,6 +29,8 @@ public:
 	void set_no_drop(bool no_drop) { m_no_drop = no_drop; } // the program runs as administrator
 	void set_previews(c_preview_pictures* previews) { m_previews = previews; } // null: none
 	void show_card(const rt_meshtool::s_model& model);
+
+	float redraw_after() const { return m_turn_after; } // seconds until the large preview turns on its own, negative: never
 
 private:
 	enum class dialog : uint8_t { none, about, replace, remove, close, card };
@@ -70,4 +74,15 @@ private:
 	int m_about_tab = 0;
 	std::string m_credits;
 	bool m_no_drop = false;
+
+	// the large preview: turned by a drag on it, on its own while idle
+	float m_yaw = 0.f, m_pitch = 0.f;
+	float m_idle = 100.f;   // seconds since the last turn by hand
+	float m_turn_after = -1.f;
+	bool m_dragging = false, m_preview_visible = false;
+	std::chrono::steady_clock::time_point m_last_turn;
+	uint32_t m_large_serial = 0;
+	std::vector<int> m_large_options; // of the last picture that was shown, kept while the next is drawn
+	float m_large_yaw = 0.f, m_large_pitch = 0.f;
+	bool m_large_kept = false;
 };

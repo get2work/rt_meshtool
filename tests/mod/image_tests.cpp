@@ -371,3 +371,22 @@ TEST(card_png) {
 	CHECK(std::ranges::equal(pixels, made::view(picture.m_pixels)));
 	CHECK(write_png(s_image{ 4, 4, {} }).empty() && write_png({}).empty());
 }
+
+TEST(card_turn) {
+	// a fin that stands out in z, so a turn changes the silhouette
+	const std::vector<std::array<float, 3>> positions{ { -0.3f, 0.f, 0.f }, { 0.3f, 0.f, 0.f }, { 0.3f, 1.f, 0.f }, { -0.3f, 1.f, 0.f }, { 0.f, 0.5f, 0.4f } };
+	const std::vector<uint32_t> indices{ 0, 1, 2, 0, 2, 3, 1, 4, 2 };
+	const std::array<s_card_part, 1> parts{ s_card_part{ positions, {}, {}, indices, nullptr } };
+	const auto front = draw_card(parts, 64);
+	CHECK(front.m_pixels == draw_card(parts, 64).m_pixels);
+	CHECK(front.m_pixels == draw_card(parts, 64, 0.f, 0.f).m_pixels); // the straight view is the same bytes
+	const auto side = draw_card(parts, 64, 90.f, 0.f);
+	CHECK(side.m_pixels != front.m_pixels);
+	CHECK(side.m_pixels == draw_card(parts, 64, 90.f, 0.f).m_pixels); // the same angle, the same pixels
+	CHECK(draw_card(parts, 64, 0.f, 30.f).m_pixels != front.m_pixels);
+	CHECK(side.m_pixels != draw_card(parts, 64, -90.f, 0.f).m_pixels);
+	bool any = false;
+	for (const auto& pixel : side.m_pixels)
+		any |= pixel[3] != 0;
+	CHECK(any);
+}

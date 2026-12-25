@@ -100,6 +100,8 @@ namespace rt_meshtool {
 		std::string m_game_version;
 		std::vector<uint32_t> m_options; // as in s_convert_request. empty: the defaults
 		uint32_t m_size = 256;           // pixels of each side, 16 to 1024
+		float m_yaw = 0.f;               // degrees, turned around the figure's upright axis
+		float m_pitch = 0.f;             // degrees, clamped to 60 either way
 	};
 
 	struct s_preview {
@@ -124,6 +126,13 @@ namespace rt_meshtool {
 		* @brief Failures come back in the result, only std::bad_alloc is thrown. After a cancel or a failure it can be asked again.
 		*/
 		virtual s_preview draw(std::span<const uint32_t> options, uint32_t size, std::stop_token cancel) = 0;
+
+		/*
+		* @brief The same picture turned, yaw and pitch in degrees. The default leaves them out: a source that cannot turn draws the front.
+		*/
+		virtual s_preview draw(std::span<const uint32_t> options, uint32_t size, float, float, std::stop_token cancel) {
+			return draw(options, size, cancel);
+		}
 	};
 
 	/*

@@ -13,6 +13,11 @@ namespace rt_meshtool {
 	std::optional<std::filesystem::path> find_scripts_folder(const std::filesystem::path& start);
 
 	/*
+	* @return The full path of this program's exe, empty if windows does not tell.
+	*/
+	std::filesystem::path program_path();
+
+	/*
 	* @return The folder this program was started from, empty if windows does not tell.
 	*/
 	std::filesystem::path program_folder();

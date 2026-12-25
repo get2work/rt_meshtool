@@ -73,6 +73,7 @@ void c_preview_pictures::take_done() {
 	}
 
 	// the oldest that were not shown in the last frame go first
+	bool evicted = false;
 	while (std::count_if(m_entries.begin(), m_entries.end(), [](const auto& entry) { return entry.second.m_image != fgui::image_handle{}; }) > static_cast<ptrdiff_t>(most_images)) {
 		auto oldest = m_entries.end();
 		for (auto entry = m_entries.begin(); entry != m_entries.end(); ++entry)
@@ -82,13 +83,23 @@ void c_preview_pictures::take_done() {
 			break;
 		m_renderer.unload_image(oldest->second.m_image);
 		m_entries.erase(oldest);
+		evicted = true;
+	}
+	if (evicted) {
+		const std::lock_guard guard(m_lock);
+		++m_forget; // its key is gone here, the worker must not keep it as finished
 	}
 }
 
 c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& options, float side) {
+	return get(options, side, 0.f, 0.f);
+}
+
+c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& options, float side, float yaw, float pitch) {
 	if (!m_open || m_mod.empty())
 		return {};
 	const auto pixels = static_cast<uint32_t>(std::clamp(std::lround(side * m_renderer.dpi_scale()), 16l, 1024l));
+	const int yaw_step = static_cast<int>(std::lround(yaw / 3.f)), pitch_step = static_cast<int>(std::lround(pitch / 3.f));
 	std::string key;
 	std::vector<uint32_t> chosen;
 	for (const int option : options) {
@@ -96,13 +107,15 @@ c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& opti
 		chosen.push_back(static_cast<uint32_t>((std::max)(option, 0)));
 	}
 	key += '@' + std::to_string(pixels);
+	if (yaw_step || pitch_step)
+		key += ';' + std::to_string(yaw_step) + ',' + std::to_string(pitch_step);
 
 	if (const auto known = m_entries.find(key); known != m_entries.end()) {
 		known->second.m_frame = m_frame;
 		return { known->second.m_image, known->second.m_failed, known->second.m_text };
 	}
 	if (std::none_of(m_asked.begin(), m_asked.end(), [&](const s_job& job) { return job.m_key == key; }))
-		m_asked.push_back({ key, std::move(chosen), pixels });
+		m_asked.push_back({ key, std::move(chosen), pixels, yaw_step * 3.f, pitch_step * 3.f });
 	return {};
 }
 
@@ -125,6 +138,7 @@ void c_preview_pictures::work(std::stop_token stop) {
 	uint32_t source_serial = 0;
 	std::unordered_set<std::string> finished;
 	uint32_t finished_serial = 0;
+	uint32_t seen_forget = 0;
 	for (;;) {
 		s_job job;
 		std::filesystem::path mod, game;
@@ -137,6 +151,10 @@ void c_preview_pictures::work(std::stop_token stop) {
 				if (m_wanted.m_serial != finished_serial) {
 					finished.clear();
 					finished_serial = m_wanted.m_serial;
+				}
+				if (m_forget != seen_forget) {
+					finished.clear();
+					seen_forget = m_forget;
 				}
 				return std::find_if(m_wanted.m_jobs.begin(), m_wanted.m_jobs.end(), [&](const s_job& each) { return !finished.contains(each.m_key); });
 			};
@@ -160,7 +178,7 @@ void c_preview_pictures::work(std::stop_token stop) {
 				source = m_open(mod, game);
 				source_serial = serial;
 			}
-			result = source->draw(job.m_options, job.m_pixels, cancel);
+			result = source->draw(job.m_options, job.m_pixels, job.m_yaw, job.m_pitch, cancel);
 		} catch (const std::exception&) {
 			result = {};
 			result.m_problems.push_back({ problem_kind::internal, {}, 0, "the preview stopped with an exception", true, "There is no picture of this." });

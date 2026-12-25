@@ -26,5 +26,11 @@ namespace rt_meshtool {
 	*/
 	s_image draw_card(std::span<const s_card_part> parts, uint32_t side = card_side);
 
+	/*
+	* @brief The same figure turned around its upright axis. Yaw and pitch are degrees, pitch is clamped to 60 either way.
+	* The framing stays the same while only the yaw changes. Not for the byte comparisons: the turned path uses sine and cosine.
+	*/
+	s_image draw_card(std::span<const s_card_part> parts, uint32_t side, float yaw, float pitch);
+
 	std::vector<uint8_t> write_png(const s_image& image); // the same bytes on every pc
 }

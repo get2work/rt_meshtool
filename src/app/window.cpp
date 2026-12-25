@@ -31,7 +31,8 @@ static LPCWSTR cursor_id(fgui::ui_cursor cursor) {
 namespace {
 	// everything that outlives the graphics device
 	struct s_app {
-		explicit s_app(const s_window_options& options) : m_options(options), m_session(options.m_converter, options.m_start) {}
+		explicit s_app(const s_window_options& options)
+			: m_options(options), m_session(options.m_converter, options.m_start, options.m_self_update, options.m_updated) {}
 
 		const s_window_options& m_options;
 		c_session m_session;
@@ -84,6 +85,7 @@ static void act(s_app& app, const s_action& wanted) {
 	case action::copy_details: copy_text(owner, session.status().m_details); break;
 	case action::remove: session.remove(wanted.m_index); break;
 	case action::remove_again: session.remove_again(); break;
+	case action::toggle_update: session.toggle_update(); break;
 	case action::convert_again: session.convert_again(wanted.m_index); break;
 	case action::stop_and_close:
 		session.cancel();
@@ -125,6 +127,8 @@ static bool run(s_app& app) {
 		if (!app.m_dropped.empty())
 			session.drop(std::exchange(app.m_dropped, {}));
 		session.update();
+		if (session.status().m_update_restart)
+			app.m_closing = true; // the new exe is started, this one goes
 
 		fgui::render->begin_frame();
 		ui.begin_frame(*fgui::render, seconds);
@@ -165,6 +169,9 @@ static bool run(s_app& app) {
 		float rest = ui.output().m_redraw_after;
 		if (tooltip >= 0.f)
 			rest = rest < 0.f ? tooltip : (std::min)(rest, tooltip);
+		const float turn = app.m_page.redraw_after();
+		if (turn >= 0.f)
+			rest = rest < 0.f ? turn : (std::min)(rest, turn);
 		if (wanted.m_kind != action::none)
 			rest = 0.f; // what it changes is seen in the next frame
 		fgui::window->set_cursor(cursor_id(ui.output().m_cursor));

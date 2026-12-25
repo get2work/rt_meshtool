@@ -19,7 +19,7 @@ namespace rt_meshtool {
 		return std::nullopt;
 	}
 
-	std::filesystem::path program_folder() {
+	std::filesystem::path program_path() {
 		std::wstring name(MAX_PATH, L'\0');
 		for (;;) {
 			const DWORD length = GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
@@ -27,10 +27,14 @@ namespace rt_meshtool {
 				return {};
 			if (length < name.size()) {
 				name.resize(length);
-				return std::filesystem::path(name).parent_path();
+				return name;
 			}
 			name.resize(name.size() * 2); // it was cut
 		}
+	}
+
+	std::filesystem::path program_folder() {
+		return program_path().parent_path();
 	}
 
 	std::filesystem::path models_folder(const std::filesystem::path& scripts) {

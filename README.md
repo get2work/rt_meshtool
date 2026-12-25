@@ -14,7 +14,7 @@ What it leaves out and says so: changes of the shape while the game runs, the li
 
 Put `rt_meshtool.exe` into your scripts folder, the one with `rt_genshin` in it. Then it finds the folder by itself. From any other place it asks for the folder at each start. Drop a mod on the window, choose its options and press Convert.
 
-The program writes only inside that folder and keeps no settings. From the registry it only reads where Genshin is installed.
+The program writes only inside that folder. Its only setting is the update checkbox, kept in `rt_meshtool.cfg` there. From the registry it only reads where Genshin is installed.
 
 After every conversion and removal it also writes the one library the script opens: `rt_genshin\models\_live\<name>.blk`, which holds the game's own host block first and then every converted model whole, and `library.json` beside it, written last. `<name>` is the first eight hex digits of the library's SHA-256. While the game is running the old library is kept and the new one is used after the next start, and the window says so; old libraries are deleted only while the game is not running. A model whose `model.blk` does not match its manifest is left out with a note. The library is kept under 1 GB.
 
@@ -31,6 +31,12 @@ The newest release is on the [releases page](https://github.com/get2work/rt_mesh
 Each is a single file and needs nothing installed.
 
 Built and tested for **Genshin Impact 7.3.0 (Global)**. It reads the installed game's own files to recognise the character and to build the library, so a new game version may need a new release of this app.
+
+## Updates
+
+The window app checks for a newer release once at its start, over HTTPS from the official GitHub releases. It downloads the new `rt_meshtool.exe` only when the release is strictly newer, verifies its SHA-256 against the release's `SHA256SUMS.txt`, and only then replaces itself — keeping the same name and place, so shortcuts keep working — and starts again. The old file is removed at the next start. Without a connection, or when anything does not match, it stays as it is and says nothing. The command line and the demo do not update themselves.
+
+To turn it off: start with `--no-update`, or untick "Check for updates when the program starts" in the window. The checkbox is kept in `rt_meshtool.cfg` in the scripts folder.
 
 ## Build from source
 
