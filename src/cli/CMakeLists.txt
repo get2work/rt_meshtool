@@ -1,0 +1,2 @@
+add_executable(rt_meshtool_cli main.cpp)
+target_link_libraries(rt_meshtool_cli PRIVATE rt_meshtool_session)

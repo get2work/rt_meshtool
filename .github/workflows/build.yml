@@ -1,0 +1,42 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          fetch-depth: 0 # the guard reads the whole history
+          persist-credentials: false
+
+      - name: Guard
+        shell: powershell
+        run: ./tools/guard.ps1 -History
+
+      # the preset names visual studio 2026, the image can have a newer one
+      - name: Configure
+        run: |
+          $newest = (cmake --help | Select-String '^\* (Visual Studio \d+ \d+)').Matches[0].Groups[1].Value
+          cmake --preset release -G $newest
+
+      - name: Build Debug
+        run: cmake --build --preset debug
+
+      - name: Build Release
+        run: cmake --build --preset release
+
+      - name: Test Debug
+        run: ctest --preset debug
+
+      - name: Test Release
+        run: ctest --preset release

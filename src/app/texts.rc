@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// users download only the exe, so the texts that have to come with it are in it
+#include "app/resource.h"
+
+resource_licence RCDATA "LICENSE"
+resource_credits RCDATA "THIRD_PARTY.md"

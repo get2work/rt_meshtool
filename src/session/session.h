@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include "session/converter.h"
+#include "session/status.h"
+#include "session/worker.h"
+
+namespace rt_meshtool {
+	/*
+	* @brief What the program does, without the window. Everything that can take long runs on one worker, update takes over what it
+	* found out. All calls belong to one thread.
+	*/
+	class c_session {
+	public:
+		/*
+		* @param start - where to look for the scripts folder first: the folder of the program.
+		*/
+		c_session(s_converter converter, const std::filesystem::path& start);
+		~c_session();
+
+		void set_wake(std::function<void()> wake) { m_worker.set_wake(std::move(wake)); }
+		void update(); // once per frame
+
+		const s_status& status() const { return m_status; }
+		s_form& form() { return m_form; }
+
+		void choose_scripts(const std::filesystem::path& folder);
+		void choose_game(const std::filesystem::path& folder);
+		void select_game(int index);
+
+		void open_mod(const std::filesystem::path& mod); // a folder, a .zip or a file in the folder of the mod
+		void choose_mod(int index);
+
+		/*
+		* @brief What was dropped on the window: a mod, or a scripts folder.
+		*/
+		void drop(const std::vector<std::filesystem::path>& paths);
+
+		void convert();              // asks first if there is a model of this name
+		void answer_replace(bool replace);
+		void save_again();
+		void cancel(); // the conversion, or the reading of a mod
+
+		void remove(int index);
+		void remove_again();
+		void convert_again(int index);
+
+		void refresh(); // the user was in another program meanwhile
+		bool busy() const { return m_worker.busy(); }
+
+	private:
+		void take_scripts(const std::filesystem::path& folder);
+		void take_games();
+		void check_game();
+		void list();
+		void clear_mod(const std::filesystem::path& mod); // what a job still finds out about the one before is not taken
+		void refuse_mod(s_message message);
+		void read_mod(const std::filesystem::path& folder);
+		void take_inspection(const std::filesystem::path& folder, s_inspection inspection);
+		void start_conversion();
+		void end_conversion(const s_convert_result& result, store_result stored);
+		void start_removing(const std::filesystem::path& folder);
+		void start_library(); // rebuild the library the script opens, after a conversion or a removal
+		void drop_blocked();
+		void find_reason();
+		void read_waiting_mod();
+
+		const s_game* game() const;
+		std::filesystem::path models() const { return models_folder(m_status.m_scripts.m_path); }
+		std::string drive() const;
+
+		const s_converter m_converter;
+		s_status m_status;
+		s_form m_form;
+
+		std::optional<s_game> m_added_game;        // by hand
+		uint32_t m_mod_serial = 0;                 // of the mod that was opened last
+		std::filesystem::path m_folder;            // that was inspected, for a zip not the one the user chose
+		std::shared_ptr<void> m_unpacked;          // keeps the files of a zip
+		std::filesystem::path m_next_mod;          // came while another one was being read
+		std::filesystem::path m_unread;            // the folder that is read as soon as the game is known
+		std::optional<s_manifest> m_again;         // the model that is made once more from the mod being read
+		std::string m_again_inner;                 // which of several mods it was made from
+		std::filesystem::path m_work, m_place;     // of the conversion that runs or is blocked
+		std::string m_running_name;
+		std::vector<s_problem> m_left_out;         // the warnings of a conversion that is blocked
+		std::filesystem::path m_removing;
+
+		struct s_source {
+			std::filesystem::path m_mod; // as the user chose it
+			std::string m_inner;         // which one, if there were several in it
+		};
+		std::map<std::filesystem::path, s_source> m_sources; // of the models converted since the start. written nowhere
+
+		c_worker m_worker; // the last member, its job can use all others
+	};
+}

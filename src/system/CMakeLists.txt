@@ -1,0 +1,5 @@
+file(GLOB system_sources CONFIGURE_DEPENDS *.cpp *.h)
+add_library(rt_meshtool_system STATIC ${system_sources})
+target_include_directories(rt_meshtool_system PUBLIC "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(rt_meshtool_system PUBLIC rt_meshtool_core rt_meshtool_options advapi32)
+target_link_libraries(rt_meshtool_system PRIVATE miniz)

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <stop_token>
+#include <string>
+#include <vector>
+
+// what the window and the command line share with the converter. all text is utf-8
+namespace rt_meshtool {
+	enum class game_edition : uint8_t { global, china };
+
+	enum class problem_kind : uint8_t {
+		no_mod,            // nothing in the folder looks like a mod
+		unknown_character,
+		not_supported,     // the mod does something that cannot be converted
+		file_missing,
+		file_damaged,
+		game_unknown,      // no game in the folder, or a version this program does not know
+		game_unreadable,   // files of the game are missing or damaged, for example during an update
+		no_access,
+		disk_full,
+		internal           // anything else
+	};
+
+	struct s_problem {
+		problem_kind m_kind = problem_kind::internal;
+		std::string m_subject; // what it is about: a file name or a character. never a full path
+		uint32_t m_line = 0;   // of the file in m_subject, from 1. 0: no line
+		std::string m_detail;  // english, for "Copy details". no full path and no user name
+		bool m_blocks = true;  // false: a warning, converting is possible
+		std::string m_text;    // a sentence for the user, to show as it is. inspect, convert and previews always fill it
+	};
+
+	// one choice the mod offers, for example a jacket that can be off
+	struct s_variant {
+		std::string m_name;
+		std::vector<std::string> m_options; // at least two
+		uint32_t m_default = 0;             // index in m_options
+	};
+
+	struct s_inspection {
+		std::string m_character_id; // a-z, 0-9 and _ only. empty: not recognised
+		std::string m_character;    // to show
+		std::string m_outfit_id;    // a-z, 0-9 and _ only
+		std::string m_outfit;       // to show
+		std::string m_name;         // proposal for s_convert_request::m_name
+		std::vector<s_variant> m_variants;
+		std::vector<std::filesystem::path> m_mods; // several mods in the folder: inspect one of these. all fields above are empty then
+		std::vector<s_problem> m_problems;
+	};
+
+	struct s_convert_request {
+		std::filesystem::path m_mod;    // folder of one mod, as given to inspect
+		std::filesystem::path m_game;   // folder of the game's exe, only read
+		game_edition m_edition = game_edition::global;
+		std::string m_game_version;     // like "1.2.3"
+		std::filesystem::path m_output; // an empty folder, the only place that is written to. whoever calls moves it to its final name
+		std::string m_name;             // to show in the list of models
+		std::vector<uint32_t> m_options; // the chosen index for each of s_inspection::m_variants, in their order
+	};
+
+	enum class convert_stage : uint8_t { reading_game, building_model, textures, picture, saving };
+
+	struct s_progress {
+		convert_stage m_stage = convert_stage::reading_game;
+		float m_fraction = 0.f; // of the whole conversion, 0 to 1, never goes back
+	};
+
+	enum class convert_status : uint8_t { done, cancelled, failed };
+
+	struct s_convert_result {
+		convert_status m_status = convert_status::failed; // only after done the output folder is complete
+		std::vector<s_problem> m_problems;                // failed: at least one that blocks. done: only warnings
+	};
+
+	using progress_callback = std::function<void(const s_progress& progress)>; // on the thread that converts. can be empty
+
+	/*
+	* @param mod - a folder. Archives are unpacked before.
+	* @param game - folder of the game's exe, only read: a mod names no character, it is found by comparing with the game's.
+	* @param cancel - what comes back then is not complete.
+	* @brief Can take some seconds, call it on a worker. Failures come back in the result, only std::bad_alloc is thrown.
+	*/
+	using inspect_function = s_inspection(const std::filesystem::path& mod, const std::filesystem::path& game, std::stop_token cancel);
+
+	/*
+	* @param cancel - asked between two blocks of work.
+	* @brief Runs until it is done, call it on a worker. Failures come back in the result, only std::bad_alloc is thrown.
+	*/
+	using convert_function = s_convert_result(const s_convert_request& request, const progress_callback& progress, std::stop_token cancel);
+
+	struct s_preview_request {
+		std::filesystem::path m_mod;     // as in s_convert_request
+		std::filesystem::path m_game;
+		game_edition m_edition = game_edition::global;
+		std::string m_game_version;
+		std::vector<uint32_t> m_options; // as in s_convert_request. empty: the defaults
+		uint32_t m_size = 256;           // pixels of each side, 16 to 1024
+	};
+
+	struct s_preview {
+		uint32_t m_width = 0; // 0: there is no picture, m_problems says why. after a cancel it is empty too
+		uint32_t m_height = 0;
+		std::vector<uint8_t> m_rgba; // 4 bytes for each pixel, top row first, straight alpha, transparent background
+		std::vector<s_problem> m_problems;
+	};
+
+	/*
+	* @brief Pictures of one mod with any of its options. What was read for one picture is kept for the next, so keep the object as long
+	* as the user looks at the mod: the first picture takes about a second, the others a moment. It writes no files and keeps none open.
+	* Belongs to one thread at a time, a worker. The files of the mod have to stay, also those of an unpacked zip.
+	*/
+	class c_preview_source {
+	public:
+		virtual ~c_preview_source() = default;
+
+		/*
+		* @param options - as in s_convert_request. Empty: the defaults.
+		* @param size - pixels of each side, 16 to 1024.
+		* @brief Failures come back in the result, only std::bad_alloc is thrown. After a cancel or a failure it can be asked again.
+		*/
+		virtual s_preview draw(std::span<const uint32_t> options, uint32_t size, std::stop_token cancel) = 0;
+	};
+
+	/*
+	* @param mod, game - as in inspect_function.
+	* @brief Returns at once, the files are read by the first draw. Never null.
+	*/
+	using open_preview_function = std::unique_ptr<c_preview_source>(const std::filesystem::path& mod, const std::filesystem::path& game);
+
+	using preview_function = s_preview(const s_preview_request& request, std::stop_token cancel); // one picture, nothing is kept
+
+	inspect_function inspect;
+	convert_function convert;
+	open_preview_function open_preview;
+	preview_function preview;
+}

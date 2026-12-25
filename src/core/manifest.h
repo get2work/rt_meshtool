@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "core/convert.h"
+
+namespace rt_meshtool {
+	inline constexpr std::string_view manifest_name = "manifest.json", model_name = "model.blk", card_name = "card.png";
+
+	struct s_manifest_file {
+		std::string m_name;
+		uint64_t m_bytes = 0;
+		std::string m_sha256; // 64 small hex digits
+	};
+
+	/*
+	* @brief One of the bundles in model.blk that take the place of the game's.
+	*/
+	struct s_manifest_bundle {
+		uint32_t m_id = 0;
+		std::string m_role;        // mesh, texture or smoothing
+		uint64_t m_offset = 0;     // from the start of model.blk
+		uint64_t m_bytes = 0;
+		uint32_t m_first_read = 0;
+		// where the game has its own
+		uint32_t m_game_block = 0;
+		uint32_t m_game_offset = 0;
+		uint32_t m_game_first_read = 0;
+		std::vector<uint32_t> m_needs; // other bundles of this file: use all of them or none
+	};
+
+	/*
+	* @brief A converted model:
+	* { "format": 3, "app": "0.1.0", "name": "To show", "game": { "edition": "global", "version": "1.2.3", "index_sha256": ".." },
+	*   "character": { "id": "abc", "name": "Abc", "outfit_id": "default", "outfit": "Default", "prefab_hashes": ["0123.."] },
+	*   "variants": [ { "name": "Jacket", "option": "On" } ],
+	*   "files": [ { "name": "model.blk", "bytes": 1, "sha256": ".." } ],
+	*   "bundles": [ { "id": 1, "role": "mesh", "offset": 0, "bytes": 1, "first_read": 1,
+	*                  "game_row": { "block": 1, "offset": 0, "first_read": 1 }, "needs": [2] } ] }
+	* It holds no path of this PC and no name of a file of the mod. What else is in it is ignored.
+	*/
+	struct s_manifest {
+		std::string m_app;
+		std::string m_name;
+		game_edition m_edition = game_edition::global;
+		std::string m_version;
+		std::string m_index_sha256;
+		std::string m_character_id, m_character;
+		std::string m_outfit_id, m_outfit;
+		std::vector<uint64_t> m_prefab_hashes;
+		std::vector<std::pair<std::string, std::string>> m_variants; // name and chosen option
+		std::vector<s_manifest_file> m_files; // all but the manifest itself
+		std::vector<s_manifest_bundle> m_bundles;
+	};
+
+	bool is_id(std::string_view text);         // a-z, 0-9 and _ only, not empty
+	bool is_plain_name(std::string_view text); // of a file that lies directly in the folder of its model
+
+	/*
+	* @return Nothing if a part is missing or a file name could lead out of the folder: then it is not one of ours.
+	*/
+	std::optional<s_manifest> parse_manifest(std::string_view text);
+
+	std::string manifest_text(const s_manifest& manifest);
+}

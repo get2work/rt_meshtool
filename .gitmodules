@@ -1,0 +1,3 @@
+[submodule "external/flashgui"]
+	path = external/flashgui
+	url = https://github.com/get2work/flashgui
