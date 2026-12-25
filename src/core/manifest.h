@@ -32,6 +32,7 @@ namespace rt_meshtool {
 		uint32_t m_game_offset = 0;
 		uint32_t m_game_first_read = 0;
 		std::vector<uint32_t> m_needs; // other bundles of this file: use all of them or none
+		uint32_t m_alternative_of = 0; // a form-alternative of this bundle (the Traveler's element forms): either loads, 0 = none
 	};
 
 	/*

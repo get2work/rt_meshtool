@@ -5,6 +5,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -212,6 +213,44 @@ namespace rt_meshtool {
 		for (size_t i = 0; i < found.size(); ++i)
 			if (found[i])
 				result.push_back(users[i]);
+		return result;
+	}
+
+	std::vector<uint32_t> traveler_variants(const c_game& game, std::string_view character_id,
+		const s_replaced_mesh& body, const std::vector<uint32_t>& base_bundles, std::stop_token cancel) {
+		std::vector<uint32_t> result;
+		if (character_id != "playerboy" && character_id != "playergirl")
+			return result;
+		std::set<uint32_t> seen(base_bundles.begin(), base_bundles.end());
+		for (const uint32_t candidate : find_candidates(game)) {
+			if (cancel.stop_requested())
+				break;
+			try {
+				const auto prefab = read_prefab(game, candidate);
+				const auto* const renderer = prefab.find("Body");
+				if (!renderer)
+					continue;
+				const auto source = prefab.bundle_of(renderer->m_mesh);
+				if (!source || seen.contains(*source))
+					continue;
+				seen.insert(*source);
+				if (!matches(game, *source, renderer->m_mesh.m_id, body))
+					continue;
+				std::optional<s_identity> identity;
+				for (const auto& material : renderer->m_materials)
+					if (const auto mat_bundle = prefab.bundle_of(material))
+						if (auto each = identity_of(read_material(game, *mat_bundle).m_name)) {
+							identity = each;
+							break;
+						}
+				if (identity && identity->m_character_id == character_id)
+					result.push_back(*source);
+			} catch (const c_data_error&) {
+				// not a character this program can read
+			}
+		}
+		std::sort(result.begin(), result.end());
+		result.erase(std::unique(result.begin(), result.end()), result.end());
 		return result;
 	}
 }

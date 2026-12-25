@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <stop_token>
+#include <string_view>
 #include <vector>
 
 #include "core/game/game.h"
@@ -30,4 +31,12 @@ namespace rt_meshtool {
 	* @return The prefabs that show this mesh, sorted.
 	*/
 	std::vector<uint32_t> prefabs_with(const c_game& game, uint32_t mesh_bundle, int64_t mesh);
+
+	/*
+	* The Traveler's element forms ship the same body under other bundle ids, with their own object ids and cab.
+	* @return The mesh bundles (other than base_bundles) whose Body mesh matches `body` and whose character is
+	* character_id. Empty for every other character, so their output stays the same.
+	*/
+	std::vector<uint32_t> traveler_variants(const c_game& game, std::string_view character_id,
+		const s_replaced_mesh& body, const std::vector<uint32_t>& base_bundles, std::stop_token cancel);
 }

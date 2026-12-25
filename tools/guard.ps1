@@ -20,7 +20,7 @@ $Repository = (Resolve-Path -LiteralPath $Repository).ProviderPath.TrimEnd('\')
 # a list of what is allowed: game files and mods come in too many types to name them all
 $text_types = '.c', '.cmake', '.cpp', '.h', '.json', '.manifest', '.md', '.ps1', '.py', '.rc', '.txt', '.yml'
 $text_names = '.gitattributes', '.gitignore', '.gitmodules', 'LICENSE', 'pre-commit'
-$binary_files = 'assets/rt_meshtool.ico', 'assets/rt_meshtool.png'
+$binary_files = 'assets/rt_meshtool.ico', 'assets/rt_meshtool.png', 'assets/preview_shenhe.png', 'assets/preview_beach.png'
 $largest = 200KB
 $larger_files = @{ 'external/miniz/miniz_zip.c' = 210KB }
 

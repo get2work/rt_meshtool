@@ -73,6 +73,7 @@ namespace rt_meshtool {
 			void same_square(s_part_textures& textures);
 			void pack(uint32_t bundle, const char* role, const s_container& original, std::span<const s_bundle_file> files);
 			void write_meshes();
+			void write_variants();
 			void write_textures();
 			void write_smoothing();
 			byte_buffer make_card();
@@ -90,6 +91,7 @@ namespace rt_meshtool {
 			std::vector<s_target> m_targets;
 			std::vector<s_new_texture> m_textures;
 			std::map<uint32_t, std::vector<int64_t>> m_replaced; // the changed meshes of each bundle
+			std::vector<uint32_t> m_variant_prefabs; // the element forms' prefabs, for the manifest hashes
 			std::vector<s_manifest_bundle> m_bundles;
 			c_writer m_block;
 		};
@@ -140,6 +142,7 @@ namespace rt_meshtool {
 		collect_textures();
 		report(convert_stage::building_model, 0.25f);
 		write_meshes();
+		write_variants();
 		report(convert_stage::textures, 0.3f);
 		write_textures();
 		report(convert_stage::textures, 0.86f);
@@ -394,6 +397,70 @@ namespace rt_meshtool {
 		}
 	}
 
+	// The Traveler's element forms load the same body under another bundle id, with their own object ids and cab.
+	// Rebuild each with the mod's geometry so the variant prefab's references resolve; the base redirect alone never loads.
+	void c_conversion::write_variants() {
+		if (m_model.m_character_id != "playerboy" && m_model.m_character_id != "playergirl")
+			return;
+		const s_target* body_target = nullptr;
+		for (const auto& target : m_targets)
+			if (target.m_renderer->m_name == "Body")
+				body_target = &target;
+		if (!body_target || body_target->m_levels.empty())
+			return;
+		const auto& own = body_target->m_levels[0].m_mesh;
+		const auto hashes = mesh_hashes(own);
+		s_replaced_mesh body;
+		body.m_name = "Body";
+		body.m_hashes = { hashes.m_position ? std::optional(hashes.m_position) : std::nullopt,
+			hashes.m_blend ? std::optional(hashes.m_blend) : std::nullopt,
+			hashes.m_texcoord ? std::optional(hashes.m_texcoord) : std::nullopt, std::nullopt };
+		body.m_first_indices = first_indices(own);
+		std::vector<uint32_t> base_bundles;
+		for (const auto& target : m_targets)
+			base_bundles.push_back(target.m_bundle);
+		const auto variants = traveler_variants(*m_game, m_model.m_character_id, body, base_bundles, m_cancel);
+		for (const uint32_t bundle : variants) {
+			if (m_replaced.contains(bundle))
+				continue;
+			auto content = m_game->load(bundle);
+			auto file = parse_serialized_file(content.m_files.at(0).m_data);
+			auto& replaced = m_replaced[bundle];
+			int64_t body_id = 0;
+			for (const auto& target : m_targets) {
+				for (size_t l = 0; l < target.m_levels.size(); ++l) {
+					const auto want = mesh_hashes(target.m_levels[l].m_mesh);
+					for (auto& object : file.m_objects) {
+						if (file.class_of(object) != class_id::mesh)
+							continue;
+						if (std::find(replaced.begin(), replaced.end(), object.m_id) != replaced.end())
+							continue;
+						const auto mesh = parse_mesh(object.m_data);
+						const auto each = mesh_hashes(mesh);
+						if (each.m_position != want.m_position || each.m_blend != want.m_blend || each.m_texcoord != want.m_texcoord)
+							continue;
+						object.m_data = build_mesh(replace_geometry(mesh, target.m_drawn));
+						replaced.push_back(object.m_id);
+						if (target.m_renderer->m_name == "Body" && l == 0)
+							body_id = object.m_id;
+						break;
+					}
+				}
+			}
+			if (replaced.empty()) {
+				m_replaced.erase(bundle);
+				continue;
+			}
+			content.m_files[0].m_data = build_serialized_file(file);
+			pack(bundle, "mesh", content.m_container, content.m_files);
+			m_bundles.back().m_alternative_of = body_target->m_bundle; // the element forms are exclusive: either mesh loads
+			if (body_id)
+				for (const uint32_t prefab : prefabs_with(*m_game, bundle, body_id))
+					m_variant_prefabs.push_back(prefab);
+			report(convert_stage::building_model, 0.29f);
+		}
+	}
+
 	void c_conversion::write_textures() {
 		float all = 1.f, done = 0.f;
 		const auto weight = [](const s_new_texture& each) { return static_cast<float>(each.m_texture.m_width) * static_cast<float>(each.m_texture.m_height); };
@@ -488,6 +555,11 @@ namespace rt_meshtool {
 		for (const uint32_t prefab : prefabs)
 			for (const uint64_t hash : m_game->path_hashes(prefab))
 				manifest.m_prefab_hashes.push_back(hash);
+		// the element forms' prefabs too, so the backend sees them; appended, the base order stays the same
+		for (const uint32_t prefab : m_variant_prefabs)
+			for (const uint64_t hash : m_game->path_hashes(prefab))
+				if (std::find(manifest.m_prefab_hashes.begin(), manifest.m_prefab_hashes.end(), hash) == manifest.m_prefab_hashes.end())
+					manifest.m_prefab_hashes.push_back(hash);
 
 		const auto variants = inspect_mod(m_request.m_mod).m_variants;
 		for (size_t i = 0; i < variants.size(); ++i) {

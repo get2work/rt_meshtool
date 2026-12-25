@@ -90,14 +90,25 @@ namespace rt_meshtool {
 			for (const auto& need : entry["needs"].m_list)
 				if (!read_number(need, bundle.m_needs.emplace_back()))
 					return false;
+			const auto alternative = entry["alternative_of"].whole();
+			if (alternative && *alternative != 0) {
+				if (*alternative > UINT32_MAX)
+					return false;
+				bundle.m_alternative_of = static_cast<uint32_t>(*alternative);
+			}
 			if (std::any_of(bundles.begin(), bundles.end(), [&](const s_manifest_bundle& other) { return other.m_id == bundle.m_id; }))
 				return false;
 			bundles.push_back(std::move(bundle));
 		}
 		return std::all_of(bundles.begin(), bundles.end(), [&](const s_manifest_bundle& bundle) {
-			return std::all_of(bundle.m_needs.begin(), bundle.m_needs.end(), [&](uint32_t need) {
+			const auto needs_ok = std::all_of(bundle.m_needs.begin(), bundle.m_needs.end(), [&](uint32_t need) {
 				return std::any_of(bundles.begin(), bundles.end(), [&](const s_manifest_bundle& other) { return other.m_id == need; });
 			});
+			if (!needs_ok || bundle.m_alternative_of == 0)
+				return needs_ok;
+			// a form-alternative points at a root bundle of the same role that is not itself an alternative
+			const auto root = std::find_if(bundles.begin(), bundles.end(), [&](const s_manifest_bundle& other) { return other.m_id == bundle.m_alternative_of; });
+			return root != bundles.end() && root->m_alternative_of == 0 && root->m_role == bundle.m_role;
 		});
 	}
 
@@ -181,7 +192,8 @@ namespace rt_meshtool {
 		text += ",\n\t\"bundles\": " + list(manifest.m_bundles, [&](const s_manifest_bundle& bundle) {
 			return number("id", bundle.m_id) + ", " + member("role", bundle.m_role) + ", " + number("offset", bundle.m_offset) + ", " + number("bytes", bundle.m_bytes) + ", " +
 				number("first_read", bundle.m_first_read) + ", \"game_row\": { " + number("block", bundle.m_game_block) + ", " + number("offset", bundle.m_game_offset) + ", " +
-				number("first_read", bundle.m_game_first_read) + " }, \"needs\": " + joined(bundle.m_needs, [](uint32_t need) { return std::to_string(need); });
+				number("first_read", bundle.m_game_first_read) + " }, \"needs\": " + joined(bundle.m_needs, [](uint32_t need) { return std::to_string(need); }) +
+				(bundle.m_alternative_of != 0 ? ", " + number("alternative_of", bundle.m_alternative_of) : "");
 		});
 		return text + "\n}\n";
 	}
