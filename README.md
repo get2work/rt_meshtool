@@ -22,7 +22,13 @@ Not affiliated with HoYoverse.
 
 ## Download
 
-The newest release is on the [releases page](https://github.com/get2work/rt_meshtool/releases) (v0.1.0). Download `rt_meshtool.exe` and put it into your scripts folder, the one with `rt_genshin` in it. It is one file and needs nothing installed.
+The newest release is on the [releases page](https://github.com/get2work/rt_meshtool/releases) (v0.1.0). The downloads are **separate files, not a zip — get the one you need**:
+
+- `rt_meshtool.exe` — the window. This is what most people want. Put it into your scripts folder, the one with `rt_genshin` in it.
+- `rt_meshtool_cli.exe` — the command line, for tests and developers (see [Command line](#command-line)).
+- `SHA256SUMS.txt` — checksums for both.
+
+Each is a single file and needs nothing installed.
 
 Built and tested for **Genshin Impact 7.3.0 (Global)**. It reads the installed game's own files to recognise the character and to build the library, so a new game version may need a new release of this app.
 
