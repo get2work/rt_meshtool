@@ -20,7 +20,7 @@ Each is a single file and needs nothing installed. Unsigned: Windows SmartScreen
 2. Drop a mod folder or `.zip` on the window, pick the options (each shows a picture), press Convert.
 3. Models land in `rt_genshin\models`; the script's Models tab lists them.
 
-**Restart:** switching between already-converted models in the Models tab is instant — no game restart. A newly converted model needs one game restart to appear: the game reads the model library at startup, and the converter window says when a restart is needed.
+**Restart:** picking another converted model in the Models tab needs no game restart, but it is not instant: it shows after the game has unloaded the character once, by a visit to the Serenitea Pot or a relog. Characters can stay in the party; sometimes it takes more than one trip. A model converted while the game is running needs one restart.
 
 Supported game: **Genshin Impact 7.3 global (build 6B0FEFC5_15C6CBCD)**. Other versions are refused rather than guessed.
 
