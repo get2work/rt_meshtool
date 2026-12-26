@@ -161,6 +161,57 @@ namespace rt_meshtool {
 		}
 	}
 
+	// where the bands go and the new texture coordinates. returns why not, empty: it fits
+	static std::string find_places(const s_drawn_mesh& mesh, const s_drawn_sub_mesh& into, const s_drawn_sub_mesh& moved, uint32_t big_side, uint32_t small_side, std::vector<s_band>& bands, std::vector<uv>& uvs) {
+		std::vector<uint8_t> moves(mesh.m_positions.size());
+		for (const uint32_t index : moved.m_indices)
+			moves[index] = 1;
+		for (const auto& sub_mesh : mesh.m_sub_meshes)
+			if (&sub_mesh != &moved && std::ranges::any_of(sub_mesh.m_indices, [&](uint32_t index) { return moves[index] != 0; }))
+				return "the parts of the mod have vertices in common";
+
+		c_coverage wanted(small_side), used(big_side);
+		for (uint32_t set = 0; set < mesh.m_uv_sets; ++set) // the back of cloth is drawn with the second one
+			if (!wanted.add(mesh, moved.m_indices, set))
+				return "the picture of " + moved.m_name + " repeats";
+		if (!used.add(mesh, into.m_indices, 0))
+			return "the picture of " + into.m_name + " repeats";
+		wanted.finish();
+		used.finish();
+		bands = find_bands(wanted);
+		std::string reason;
+		if (!place_bands(bands, used, reason))
+			return reason;
+
+		uvs = mesh.m_uvs;
+		for (size_t i = 0; i < moves.size(); ++i)
+			for (size_t set = 0; moves[i] && set < mesh.m_uv_sets; ++set)
+				if (!move_uv(uvs[i * mesh.m_uv_sets + set], bands, small_side, big_side))
+					return "a texture coordinate cannot be moved";
+		return {};
+	}
+
+	bool can_share_textures(const s_drawn_mesh& mesh, std::array<uint32_t, 2> sub_meshes, std::array<uint32_t, 2> sides, std::array<uint32_t, 2> sets) {
+		const size_t big = sides[1] > sides[0] ? 1 : 0, small = 1 - big;
+		const auto& into = mesh.m_sub_meshes[sub_meshes[big]];
+		std::vector<s_band> bands;
+		std::vector<uv> uvs;
+		if (!find_places(mesh, into, mesh.m_sub_meshes[sub_meshes[small]], sides[big], sides[small], bands, uvs).empty())
+			return false;
+		c_coverage others(sides[big]); // find_places looks at the first set only
+		for (uint32_t set = 1; set < mesh.m_uv_sets; ++set)
+			if (sets[big] >> set & 1 && !others.add(mesh, into.m_indices, set))
+				return false;
+		others.finish();
+		return std::ranges::none_of(bands, [&](const s_band& band) {
+			for (uint32_t y = 0; y < band.m_height; ++y)
+				for (uint32_t x = 0; x < band.m_width; ++x)
+					if (others.used(band.m_to_x + x, band.m_to_y + y))
+						return true;
+			return false;
+		});
+	}
+
 	std::optional<s_shared_textures> share_textures(s_drawn_mesh& mesh, std::array<uint32_t, 2> sub_meshes, const std::array<s_part_textures, 2>& textures, s_problem& problem) {
 		if (sub_meshes[0] == sub_meshes[1] || (std::max)(sub_meshes[0], sub_meshes[1]) >= mesh.m_sub_meshes.size() || !mesh.m_uv_sets) {
 			problem = { problem_kind::internal, {}, 0, "two different parts are needed to share a texture" };
@@ -177,34 +228,12 @@ namespace rt_meshtool {
 		if (!is_square(textures[big].m_diffuse, big_side) || !is_square(textures[big].m_light_map, big_side) || !is_square(textures[small].m_diffuse, small_side) || !is_square(textures[small].m_light_map, small_side))
 			return refuse("that needs square ones, with the diffuse and the light map of one size");
 
-		std::vector<uint8_t> moves(mesh.m_positions.size());
-		for (const uint32_t index : moved.m_indices)
-			moves[index] = 1;
-		for (const auto& sub_mesh : mesh.m_sub_meshes)
-			if (&sub_mesh != &moved && std::ranges::any_of(sub_mesh.m_indices, [&](uint32_t index) { return moves[index] != 0; }))
-				return refuse("the parts of the mod have vertices in common");
-
-		c_coverage wanted(small_side), used(big_side);
-		for (uint32_t set = 0; set < mesh.m_uv_sets; ++set) // the back of cloth is drawn with the second one
-			if (!wanted.add(mesh, moved.m_indices, set))
-				return refuse("the picture of " + moved.m_name + " repeats");
-		if (!used.add(mesh, into.m_indices, 0))
-			return refuse("the picture of " + into.m_name + " repeats");
-		wanted.finish();
-		used.finish();
 		s_shared_textures result;
 		result.m_into = sub_meshes[big];
 		result.m_moved = sub_meshes[small];
-		result.m_bands = find_bands(wanted);
-		std::string reason;
-		if (!place_bands(result.m_bands, used, reason))
+		std::vector<uv> uvs;
+		if (const auto reason = find_places(mesh, into, moved, big_side, small_side, result.m_bands, uvs); !reason.empty())
 			return refuse(reason);
-
-		auto uvs = mesh.m_uvs;
-		for (size_t i = 0; i < moves.size(); ++i)
-			for (size_t set = 0; moves[i] && set < mesh.m_uv_sets; ++set)
-				if (!move_uv(uvs[i * mesh.m_uv_sets + set], result.m_bands, small_side, big_side))
-					return refuse("a texture coordinate cannot be moved");
 		result.m_textures.m_diffuse = with_bands(textures[big].m_diffuse, textures[small].m_diffuse, result.m_bands);
 		result.m_textures.m_light_map = with_bands(textures[big].m_light_map, textures[small].m_light_map, result.m_bands);
 		mesh.m_uvs = std::move(uvs);

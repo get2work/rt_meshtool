@@ -154,12 +154,18 @@ namespace rt_meshtool {
 			component.m_blend = m_ini.find(start + "blend");
 			component.m_texcoord = m_ini.find(start + "texcoord");
 			component.m_index = m_ini.find(start + "ib");
-			for (const auto& [part, name] : { std::pair(component.m_blend, "Blend"), std::pair(component.m_texcoord, "Texcoord"), std::pair(component.m_index, "IB") })
+			for (const auto& [part, name] : { std::pair(component.m_blend, "Blend"), std::pair(component.m_texcoord, "Texcoord") })
 				if (!part)
 					return refuse(section.m_line, "there is no [TextureOverride" + component.m_mesh.m_name + name + "] beside this section");
 
 			auto& hashes = component.m_mesh.m_hashes;
-			if (!find_hash(section, hashes.m_position) || !find_hash(*component.m_blend, hashes.m_blend) || !find_hash(*component.m_texcoord, hashes.m_texcoord) || !find_hash(*component.m_index, hashes.m_index))
+			if (!find_hash(section, hashes.m_position) || !find_hash(*component.m_blend, hashes.m_blend) || !find_hash(*component.m_texcoord, hashes.m_texcoord))
+				return false;
+			if (!component.m_index) {
+				components.push_back(std::move(component));
+				continue;
+			}
+			if (!find_hash(*component.m_index, hashes.m_index))
 				return false;
 			for (const auto& part : m_ini.m_sections) {
 				if (&part == component.m_index || !lower_case(part.m_name).starts_with(override_word) || !find_key(part.m_body, "hash"))
@@ -713,6 +719,12 @@ namespace rt_meshtool {
 		return given;
 	}
 
+	std::optional<size_t> repair_vertices(s_mod_mesh& mesh) {
+		repair_normals(mesh);
+		const size_t given = give_weights(mesh);
+		return given == ~size_t{ 0 } ? std::nullopt : std::optional(given);
+	}
+
 	bool c_mesh_reader::read(std::stop_token cancel, std::vector<s_mod_mesh>& meshes, std::vector<s_problem>& warnings) {
 		std::vector<s_component> components;
 		if (!find_components(components))
@@ -733,6 +745,11 @@ namespace rt_meshtool {
 			mesh.m_hashes = component.m_mesh.m_hashes;
 			if (!read_vertices(component, positions[i], mesh))
 				return false;
+			if (!component.m_index) {
+				mesh.m_game_triangles = true;
+				meshes.push_back(std::move(mesh));
+				continue;
+			}
 
 			s_state index;
 			m_draws.clear();
@@ -750,12 +767,11 @@ namespace rt_meshtool {
 					warnings.push_back({ problem_kind::not_supported, mod_files::shown(m_file), part->m_line, bare->m_name + " brings no diffuse texture, the one of the game stays", false });
 			}
 			std::ranges::stable_sort(mesh.m_parts, {}, &s_mod_part::m_first_index);
-			repair_normals(mesh);
-			if (const size_t given = give_weights(mesh); given == ~size_t{ 0 })
+			if (const auto given = repair_vertices(mesh); !given)
 				return refuse(component.m_position->m_line, mesh.m_name + ": some vertices hang on no bone, and no vertex near them does", problem_kind::file_damaged);
-			else if (given)
+			else if (*given)
 				warnings.push_back({ problem_kind::file_damaged, mod_files::shown(m_file), component.m_blend->m_line,
-					mesh.m_name + ": " + std::to_string(given) + " vertices hang on no bone, they move with the nearest one now", false });
+					mesh.m_name + ": " + std::to_string(*given) + " vertices hang on no bone, they move with the nearest one now", false });
 			m_index_files.clear();
 			meshes.push_back(std::move(mesh));
 		}

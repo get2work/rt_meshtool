@@ -193,7 +193,8 @@ namespace rt_meshtool {
 		return levels;
 	}
 
-	static std::optional<s_reference> texture_slot(byte_view material, std::string_view name) {
+	// where the value of a property starts
+	static std::optional<size_t> find_property(byte_view material, std::string_view name) {
 		c_writer key;
 		key.write(static_cast<uint32_t>(name.size()));
 		key.add(name);
@@ -201,7 +202,7 @@ namespace rt_meshtool {
 		const auto found = std::search(material.begin(), material.end(), wanted.begin(), wanted.end());
 		if (found == material.end())
 			return std::nullopt;
-		return reference_at(material, static_cast<size_t>(found - material.begin()) + (wanted.size() + 3) / 4 * 4);
+		return static_cast<size_t>(found - material.begin()) + (wanted.size() + 3) / 4 * 4;
 	}
 
 	s_material read_material(const c_game& game, uint32_t bundle) {
@@ -213,11 +214,16 @@ namespace rt_meshtool {
 
 		const auto externals = find_externals(game, file, bundle);
 		const auto texture = [&](std::string_view slot) -> std::optional<uint32_t> {
-			const auto reference = texture_slot(object->m_data, slot);
+			const auto place = find_property(object->m_data, slot);
+			const auto reference = place ? std::optional(reference_at(object->m_data, *place)) : std::nullopt;
 			const auto index = reference ? static_cast<size_t>(reference->m_file) - 1 : externals.size();
 			return reference && reference->m_file > 0 && index < externals.size() ? externals[index] : std::nullopt;
 		};
-		return { read_name(object->m_data, 0), texture("_MainTex"), texture("_LightMapTex"), texture("_BumpMap") };
+		const auto is_on = [&](std::string_view name) {
+			const auto place = find_property(object->m_data, name);
+			return !place || c_reader(object->m_data, *place).read<float>() != 0.f;
+		};
+		return { read_name(object->m_data, 0), texture("_MainTex"), texture("_LightMapTex"), texture("_BumpMap"), is_on("_UseBackFaceUV2") || is_on("_BackFaceAlphaClipWithUV1") };
 	}
 
 	static std::string make_id(std::string_view text) {

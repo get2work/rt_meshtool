@@ -48,6 +48,7 @@ namespace rt_meshtool {
 		std::optional<uint32_t> m_diffuse; // bundles of the textures
 		std::optional<uint32_t> m_light_map;
 		std::optional<uint32_t> m_normal_map;
+		bool m_second_uvs = true; // the back of its triangles is drawn with the second set of texture coordinates
 
 		bool operator==(const s_material&) const = default;
 	};

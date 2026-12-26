@@ -35,6 +35,12 @@ TEST(plain_texts) {
 	CHECK(problems[4].m_text.find("33 MB") != std::string::npos);
 	for (const auto& problem : problems)
 		CHECK(!problem.m_text.empty() && problem.m_text.back() == '.' && problem.m_text[0] >= 'A' && problem.m_text[0] <= 'Z');
+	s_problem eyes{ problem_kind::not_supported, "MadeEyes", 0, "MadeEyes stays the game's, the mod has new vertices for it but no triangles, and those of the game do not fit", false };
+	explain(eyes);
+	CHECK(eyes.m_text == "MadeEyes stays the game's own: the mod changes it only in part, and that part does not fit the installed Genshin.");
+	s_problem body{ problem_kind::not_supported, "Made", 0, "it is incomplete, it replaces the vertices of the body but has no section for its triangles" };
+	explain(body);
+	CHECK(body.m_text.starts_with("This mod is incomplete: it changes the points of the body"));
 	s_problem written{ problem_kind::internal, {}, 0, "x", true, "Kept as it is." };
 	explain(written);
 	CHECK(written.m_text == "Kept as it is.");

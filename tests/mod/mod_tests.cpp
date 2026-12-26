@@ -81,6 +81,33 @@ TEST(mod_whole) {
 	CHECK(!read_mod_file(work, L"..\\x.dds", problem) && !read_mod_file(work, work / "made.ini", problem) && !read_mod_file(work, L"other", problem));
 }
 
+// a second mesh whose buffers are replaced, but not its triangles: the game draws its own with them
+TEST(mod_without_index_section) {
+	made::write_files(work);
+	made::write(work / "Other.buf", made::view(std::vector<s_position_vertex>(3, { { 1.f, 2.f, 3.f }, { 0.f, 0.f, 1.f }, {} })));
+	const std::string eyes = "\n[TextureOverrideMadeEyesPosition]\nhash = 44444444\nif $jacket == 1\nvb0 = ResourceMadePosition\nelse\nvb0 = ResourceOther\nendif\n[TextureOverrideMadeEyesBlend]\nhash = 55555555\nhandling = skip\nvb1 = ResourceMadeBlend\ndraw = 8, 0\n"
+		"[TextureOverrideMadeEyesTexcoord]\nhash = 66666666\nvb1 = ResourceMadeTexcoord\n[ResourceOther]\nstride = 40\nfilename = Other.buf\n";
+	made::write(work / "made.ini", made::ini() + eyes);
+	const auto info = inspect_mod(work);
+	CHECK(info.m_problems.empty() && info.m_meshes.size() == 2 && info.m_variants.size() == 1);
+	CHECK(info.m_meshes.size() == 2 && (info.m_meshes[1] == s_replaced_mesh{ "MadeEyes", { 0x44444444, 0x55555555, 0x66666666, {} }, {} }));
+	auto mod = read(work);
+	CHECK(mod && mod->m_meshes.size() == 2 && !mod->m_meshes[0].m_game_triangles && mod->m_meshes[1].m_game_triangles && mod->m_meshes[1].m_parts.empty() && mod->m_meshes[1].m_positions.size() == made::vertices);
+	mod = read(work, { 0 });
+	CHECK(mod && mod->m_meshes[1].m_positions.size() == 3);
+
+	// a choice that only moves these vertices can be seen
+	auto text = made::replaced(made::ini(), "drawindexed = 3, 3, 4\nendif", "endif\ndrawindexed = 3, 3, 4");
+	made::write(work / "made.ini", text + eyes);
+	CHECK(inspect_mod(work).m_variants.size() == 1);
+
+	// what else is missing is still said, and triangles without vertices too
+	made::write(work / "made.ini", made::ini() + made::replaced(eyes, "MadeEyesTexcoord]", "MadeOtherTexcoord]"));
+	CHECK(refusal(work).m_detail.find("[TextureOverrideMadeEyesTexcoord]") != std::string::npos);
+	made::write(work / "made.ini", made::replaced(made::ini(), "[TextureOverrideMadeIB]", "[TextureOverrideMadeXB]"));
+	CHECK(refusal(work).m_detail.find("replaces triangles") != std::string::npos);
+}
+
 TEST(mod_drawn_mesh) {
 	made::write_files(work);
 	made::write(work / "made.ini", made::ini());
@@ -447,6 +474,12 @@ TEST(recognise_meshes) {
 	CHECK(!recognise(std::vector{ body, body }, source, {}, problem) && problem.m_kind == problem_kind::not_supported);
 	CHECK(!recognise(std::vector{ eyes }, source, {}, problem)); // the game's mesh has no such buffer
 	CHECK(!recognise({}, source, {}, problem));
+
+	// without an index section: any mesh but the body
+	const s_replaced_mesh bare_hair{ "A", { 4, 5, 6, {} }, {} }, bare_body{ "B", { 1, 2, 3, {} }, {} };
+	result = recognise(std::vector{ bare_hair, body }, source, {}, problem);
+	CHECK(result && (result->m_meshes == std::vector<size_t>{ 1, 0 }) && result->m_warnings.empty());
+	CHECK(!recognise(std::vector{ hair, bare_body }, source, {}, problem) && problem.m_kind == problem_kind::not_supported && problem.m_detail.find("incomplete") != std::string::npos);
 	source.m_broken = true;
 	CHECK(!recognise(std::vector{ body }, source, {}, problem) && problem.m_kind == problem_kind::game_unreadable);
 }

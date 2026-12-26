@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
+#include <tuple>
 
 #include "core/build/figure.h"
 #include "core/build/guard.h"
 #include "core/build/model_search.h"
 #include "core/build/new_mesh.h"
 #include "core/build/new_texture.h"
+#include "core/build/sharing.h"
 #include "core/image/texture.h"
 #include "core/mod/mod.h"
 #include "core/mod/recognise.h"
@@ -26,6 +29,7 @@ namespace rt_meshtool {
 			const s_renderer* m_renderer = nullptr;
 			std::vector<uint32_t> m_first_indices;
 			std::vector<s_material> m_materials;
+			std::optional<s_mesh> m_own; // the game's, only where the mod draws with its triangles
 		};
 
 		class c_source final : public c_preview_source {
@@ -90,6 +94,8 @@ namespace rt_meshtool {
 						continue;
 					}
 					replaced.m_first_indices = first_indices(own);
+					if (mod.m_meshes[i].m_game_triangles)
+						replaced.m_own = own;
 					for (const auto& material : replaced.m_renderer->m_materials) {
 						const auto source = m_prefab.bundle_of(material);
 						require_data(source.has_value(), "a material is not where the prefab says");
@@ -116,6 +122,131 @@ namespace rt_meshtool {
 					known = m_mod_pictures.emplace(file, picture ? std::move(*picture) : s_image{}).first;
 				}
 				return &known->second;
+			}
+
+			// what the converter would do with the parts that share a texture in the game. m_pictures of a part counts in files
+			std::vector<s_problem> share(std::span<s_sharing_part> parts, std::span<const s_drawn_mesh* const> meshes, const std::vector<fs::path>& files, size_t face, std::stop_token cancel) {
+				std::vector<s_problem> notes;
+				m_agreed.clear();
+				std::map<uint32_t, size_t> whole;
+				if (m_face_bundle && face)
+					whole.emplace(m_face_bundle, face);
+				const auto add_face = [&](std::span<s_sharing_part> to, const std::vector<size_t>& group) {
+					for (const size_t i : group)
+						if (const auto& diffuse = to[i].m_material->m_diffuse; diffuse && whole.contains(*diffuse) && !to[i].m_pictures[0])
+							to[i].m_pictures[0] = whole.at(*diffuse);
+				};
+				for (const auto& group : sharing_groups(parts)) {
+					std::vector<s_sharing_part> by_name(parts.begin(), parts.end());
+					add_face(by_name, group);
+					if (want_different_pictures(by_name, group)) // the pictures are read only if it matters
+						number_by_content(parts, group, files);
+					add_face(parts, group);
+					if (!want_different_pictures(parts, group)) {
+						for (const size_t i : group)
+							if (parts[i].m_material->m_diffuse && parts[i].m_pictures[0])
+								m_agreed[*parts[i].m_material->m_diffuse] = mod_picture(files[parts[i].m_pictures[0] - 1]);
+						continue;
+					}
+					std::set<uint32_t> textures;
+					for (const size_t i : group)
+						for (const auto kind : carried_textures)
+							if (const auto bundle = texture_of(*parts[i].m_material, kind))
+								textures.insert(*bundle);
+					std::vector<const s_renderer*> replaced;
+					for (size_t i = 0; i < m_replaced.size(); ++i)
+						if (meshes[i])
+							replaced.push_back(m_replaced[i].m_renderer);
+					const auto size_of = [&](uint32_t bundle, size_t picture) { 
+						const auto size = picture ? mod_picture_size(files[picture - 1]) : game_picture_size(bundle);
+						return s_pack_source{ (std::max)(size.m_width, 1u), (std::max)(size.m_height, 1u) };
+					};
+					s_problem problem;
+					const auto layout = lay_out(parts, group, meshes, fixed_corners(*m_game, m_prefab, replaced, textures), whole, size_of, cancel, problem);
+					if (cancel.stop_requested())
+						throw s_cancelled{};
+					if (!layout)
+						throw s_refused{ problem };
+					notes.insert(notes.end(), layout->m_notes.begin(), layout->m_notes.end());
+				}
+				return notes;
+			}
+
+			// the converter's numbers: 0 for a copy of the game's picture, and one for files with the same content
+			void number_by_content(std::span<s_sharing_part> parts, const std::vector<size_t>& group, const std::vector<fs::path>& files) {
+				for (size_t kind = 0; kind < carried_textures.size(); ++kind) {
+					const auto is_alike = [&](size_t a, size_t b) {
+						return std::ranges::all_of(carried_textures, [&](texture_kind each) { return texture_of(*parts[a].m_material, each) == texture_of(*parts[b].m_material, each); });
+					};
+					std::vector<size_t> numbers;
+					for (const size_t i : group) {
+						size_t number = parts[i].m_pictures[kind];
+						// one that cannot be read is left out for all parts with the same textures
+						if (carried_textures[kind] == texture_kind::normal_map && std::ranges::any_of(group, [&](size_t other) { return is_alike(i, other) && parts[other].m_pictures[kind] && !mod_picture_size(files[parts[other].m_pictures[kind] - 1]).m_width; }))
+							number = 0;
+						if (number && is_same_as_game(files[number - 1], *texture_of(*parts[i].m_material, carried_textures[kind])))
+							number = 0;
+						for (size_t first = 1; first < number; ++first)
+							if (is_same_file(files[first - 1], files[number - 1], !kind))
+								number = first;
+						numbers.push_back(number);
+					}
+					for (size_t i = 0; i < group.size(); ++i)
+						parts[group[i]].m_pictures[kind] = numbers[i];
+				}
+			}
+
+			bool is_same_file(const fs::path& a, const fs::path& b, bool srgb) {
+				const auto [known, added] = m_same_files.try_emplace({ a, b, srgb });
+				if (added && mod_picture_size(a) == mod_picture_size(b)) {
+					s_problem ignored;
+					const auto first = read_mod_file(m_mod, a, ignored), second = read_mod_file(m_mod, b, ignored);
+					known->second = first && second && is_same_texture(*first, *second, srgb);
+				}
+				return known->second;
+			}
+
+			bool is_same_as_game(const fs::path& file, uint32_t bundle) {
+				const auto [known, added] = m_same_as_game.try_emplace({ file, bundle });
+				if (added && mod_picture_size(file) == game_picture_size(bundle)) {
+					const auto game = load_texture(*m_game, bundle);
+					const auto blocks = game.level(0);
+					const auto original = write_dds({ static_cast<uint32_t>(game.m_object.m_width), static_cast<uint32_t>(game.m_object.m_height), game.srgb(), { { blocks.begin(), blocks.end() } } });
+					s_problem ignored;
+					const auto bytes = read_mod_file(m_mod, file, ignored);
+					known->second = bytes && is_same_texture(*bytes, original, game.srgb(), true);
+				}
+				return known->second;
+			}
+
+			// 0 x 0: it cannot be read
+			s_pack_source mod_picture_size(const fs::path& file) {
+				const auto [known, added] = m_mod_sizes.try_emplace(file);
+				if (added) {
+					s_problem ignored;
+					const auto bytes = read_mod_file(m_mod, file, ignored);
+					if (const auto texture = bytes ? read_dds(*bytes, {}, true, ignored, true, {}, largest_texture) : std::nullopt)
+						known->second = limited_size(texture->m_width, texture->m_height);
+				}
+				return known->second;
+			}
+
+			s_pack_source game_picture_size(uint32_t bundle) {
+				const auto [known, added] = m_game_sizes.try_emplace(bundle);
+				if (added) {
+					const auto texture = load_texture(*m_game, bundle).m_object;
+					known->second = { static_cast<uint32_t>(texture.m_width), static_cast<uint32_t>(texture.m_height) };
+				}
+				return known->second;
+			}
+
+			static size_t picture_number(const fs::path& file, std::vector<fs::path>& files) {
+				if (file.empty())
+					return 0;
+				const auto number = static_cast<size_t>(std::ranges::find(files, file) - files.begin()) + 1;
+				if (number > files.size())
+					files.push_back(file);
+				return number;
 			}
 
 			const s_image* game_picture(uint32_t bundle) {
@@ -166,11 +297,42 @@ namespace rt_meshtool {
 					own.reserve(m_replaced.size());
 					std::vector<const s_figure_shape*> shapes;
 					const auto picture_of = [&](uint32_t bundle) {
+						if (const auto agreed = m_agreed.find(bundle); agreed != m_agreed.end())
+							return agreed->second;
 						return bundle && bundle == m_face_bundle && !mod->m_face_diffuse.empty() ? mod_picture(mod->m_face_diffuse) : game_picture(bundle);
 					};
+
+					std::vector<std::optional<s_drawn_mesh>> drawn_meshes;
+					std::vector<const s_drawn_mesh*> meshes;
+					std::vector<s_sharing_part> parts;
+					std::vector<fs::path> files;
+					drawn_meshes.reserve(m_replaced.size());
+					for (const auto& replaced : m_replaced) {
+						const auto mesh = std::ranges::find(mod->m_meshes, replaced.m_name, &s_mod_mesh::m_name);
+						auto& drawn = drawn_meshes.emplace_back();
+						if (mesh != mod->m_meshes.end() && mesh->m_game_triangles && !(replaced.m_own && take_game_triangles(*replaced.m_own, *mesh))) {
+							mod->m_warnings.push_back({ problem_kind::not_supported, mesh->m_name, 0, mesh->m_name + " stays the game's, the mod has new vertices for it but no triangles, and those of the game do not fit", false });
+						} else if (mesh != mod->m_meshes.end()) {
+							drawn = drawn_mesh(*mesh, replaced.m_first_indices, problem);
+							if (!drawn)
+								throw s_refused{ problem };
+						}
+						meshes.push_back(drawn ? &*drawn : nullptr);
+						for (uint32_t i = 0; drawn && i < drawn->m_sub_meshes.size() && i < replaced.m_materials.size(); ++i) {
+							if (drawn->m_sub_meshes[i].m_indices.empty())
+								continue;
+							s_sharing_part part{ meshes.size() - 1, i, &replaced.m_materials[i] };
+							for (size_t kind = 0; kind < carried_textures.size(); ++kind)
+								if (texture_of(*part.m_material, carried_textures[kind]))
+									part.m_pictures[kind] = picture_number(drawn->m_sub_meshes[i].m_textures[static_cast<size_t>(carried_textures[kind])], files);
+							parts.push_back(part);
+						}
+					}
+					const size_t face = picture_number(mod->m_face_diffuse, files);
+					auto notes = share(parts, meshes, files, face, cancel);
 					for (const auto& renderer : m_prefab.m_renderers) {
 						const auto replaced = std::ranges::find(m_replaced, &renderer, &s_replaced::m_renderer);
-						if (replaced == m_replaced.end()) {
+						if (replaced == m_replaced.end() || !drawn_meshes[static_cast<size_t>(replaced - m_replaced.begin())]) {
 							if (!renderer.m_shown)
 								continue;
 							if (const auto* const shape = game_shape_of(renderer)) {
@@ -180,12 +342,7 @@ namespace rt_meshtool {
 							}
 							continue;
 						}
-						const auto mesh = std::ranges::find(mod->m_meshes, replaced->m_name, &s_mod_mesh::m_name);
-						if (mesh == mod->m_meshes.end())
-							continue;
-						const auto drawn = drawn_mesh(*mesh, replaced->m_first_indices, problem);
-						if (!drawn)
-							throw s_refused{ problem };
+						const auto& drawn = drawn_meshes[static_cast<size_t>(replaced - m_replaced.begin())];
 						auto& shape = own.emplace_back(mod_shape(*drawn, replaced->m_materials));
 						size_t piece = 0;
 						for (const auto& sub_mesh : drawn->m_sub_meshes) {
@@ -197,7 +354,8 @@ namespace rt_meshtool {
 						}
 						shapes.push_back(&shape);
 					}
-					m_assembled = { chosen, std::move(own), std::move(shapes), mod->m_warnings };
+					notes.insert(notes.begin(), mod->m_warnings.begin(), mod->m_warnings.end());
+					m_assembled = { chosen, std::move(own), std::move(shapes), std::move(notes) };
 				}
 				if (cancel.stop_requested())
 					throw s_cancelled{};
@@ -220,6 +378,11 @@ namespace rt_meshtool {
 			uint32_t m_face_bundle = 0;
 			std::map<fs::path, s_image> m_mod_pictures;
 			std::map<uint32_t, s_image> m_game_pictures;
+			std::map<fs::path, s_pack_source> m_mod_sizes;
+			std::map<uint32_t, s_pack_source> m_game_sizes;
+			std::map<std::tuple<fs::path, fs::path, bool>, bool> m_same_files;
+			std::map<std::pair<fs::path, uint32_t>, bool> m_same_as_game;
+			std::map<uint32_t, const s_image*> m_agreed; // textures of the game that all parts replace by the same picture, so what the mod leaves alone shows it too
 			std::map<const s_renderer*, std::optional<s_figure_shape>> m_game_shapes;
 
 			// the figure of the options last drawn, so that another angle is only the raster

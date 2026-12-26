@@ -15,6 +15,7 @@
 #include "core/build/new_texture.h"
 #include "core/build/output.h"
 #include "core/build/prefab.h"
+#include "core/build/sharing.h"
 #include "core/game/hash.h"
 #include "core/game/smoothing.h"
 #include "core/image/atlas.h"
@@ -26,9 +27,7 @@
 #include "core/version.h"
 
 namespace rt_meshtool {
-	static constexpr uint32_t largest_texture = 2048; // a larger one costs much memory in the game and is hardly ever seen that close
 	static constexpr uint32_t card_texture = 512;
-	static constexpr std::array carried_textures{ texture_kind::diffuse, texture_kind::light_map, texture_kind::normal_map };
 
 	namespace {
 		struct s_level {
@@ -45,15 +44,11 @@ namespace rt_meshtool {
 			s_drawn_mesh m_drawn;
 		};
 
-		struct s_sub_mesh_key {
-			size_t m_target = 0;
-			uint32_t m_sub_mesh = 0;
-		};
-
 		struct s_new_texture {
 			uint32_t m_bundle = 0;
 			s_game_texture m_original;
 			s_texture m_texture;
+			uint32_t m_largest_side = largest_texture;
 		};
 
 		class c_conversion {
@@ -67,9 +62,15 @@ namespace rt_meshtool {
 			void report(convert_stage stage, float fraction);
 			void find_targets();
 			void collect_textures();
-			void collect_group(const std::vector<s_sub_mesh_key>& members);
-			void add_texture(uint32_t bundle, s_texture texture);
+			void read_pictures(const std::vector<size_t>& group);
+			void read_face();
+			void share(const std::vector<size_t>& group);
+			bool share_below(const std::vector<size_t>& group);
+			void add_texture(uint32_t bundle, s_texture texture, uint32_t largest_side = largest_texture);
+			size_t picture_number(const std::filesystem::path& file, bool srgb);
 			s_texture read_texture(const std::filesystem::path& file, bool srgb);
+			s_texture limited_texture(uint32_t bundle, size_t picture);
+			s_drawn_sub_mesh& sub_mesh_of(const s_sharing_part& part) { return m_targets[part.m_mesh].m_drawn.m_sub_meshes[part.m_sub_mesh]; }
 			void same_square(s_part_textures& textures);
 			void pack(uint32_t bundle, const char* role, const s_container& original, std::span<const s_bundle_file> files);
 			void write_meshes();
@@ -89,6 +90,11 @@ namespace rt_meshtool {
 			s_game_model m_model;
 			s_prefab m_prefab;
 			std::vector<s_target> m_targets;
+			std::vector<s_sharing_part> m_parts;       // all that are drawn
+			std::vector<picture_numbers> m_brought;    // for each part: as m_pictures, but copies of the game's have their number
+			std::vector<s_texture> m_pictures;         // number 1 is the first
+			std::map<std::pair<std::filesystem::path, bool>, size_t> m_picture_numbers;
+			std::map<uint32_t, size_t> m_whole_pictures; // of textures that the mod replaces wherever they are used
 			std::vector<s_new_texture> m_textures;
 			std::map<uint32_t, std::vector<int64_t>> m_replaced; // the changed meshes of each bundle
 			std::vector<uint32_t> m_variant_prefabs; // the element forms' prefabs, for the manifest hashes
@@ -104,10 +110,6 @@ namespace rt_meshtool {
 		std::sort(result.m_first_indices.begin(), result.m_first_indices.end());
 		result.m_first_indices.erase(std::unique(result.m_first_indices.begin(), result.m_first_indices.end()), result.m_first_indices.end());
 		return result;
-	}
-
-	static std::optional<uint32_t> texture_of(const s_material& material, texture_kind kind) {
-		return kind == texture_kind::diffuse ? material.m_diffuse : kind == texture_kind::light_map ? material.m_light_map : material.m_normal_map;
 	}
 
 	static s_problem not_supported(const std::string& subject, const std::string& detail, bool blocks = true) {
@@ -191,6 +193,10 @@ namespace rt_meshtool {
 				m_mod.m_warnings.push_back(not_supported(name, "the new " + target.m_renderer->m_name + " is left out, the game's has expressions that the mod does not bring", false));
 				continue;
 			}
+			if (m_mod.m_meshes[i].m_game_triangles && !take_game_triangles(own, m_mod.m_meshes[i])) {
+				m_mod.m_warnings.push_back(not_supported(name, name + " stays the game's, the mod has new vertices for it but no triangles, and those of the game do not fit", false));
+				continue;
+			}
 			for (const int64_t id : detail_levels(m_prefab, target.m_renderer->m_mesh)) {
 				auto mesh = load(id);
 				if (mesh.m_bone_hashes != own.m_bone_hashes || !mesh.m_shape_vertices.empty())
@@ -244,81 +250,233 @@ namespace rt_meshtool {
 		return std::move(*texture);
 	}
 
-	void c_conversion::add_texture(uint32_t bundle, s_texture texture) {
-		const auto known = std::find_if(m_textures.begin(), m_textures.end(), [&](const s_new_texture& each) { return each.m_bundle == bundle; });
-		if (known == m_textures.end())
-			m_textures.push_back({ bundle, load_texture(*m_game, bundle), std::move(texture) });
-		else if (known->m_texture.m_levels != texture.m_levels)
-			throw s_refused{ not_supported({}, "it needs two different pictures where the game has one texture") };
+	void c_conversion::add_texture(uint32_t bundle, s_texture texture, uint32_t largest_side) {
+		if (std::none_of(m_textures.begin(), m_textures.end(), [&](const s_new_texture& each) { return each.m_bundle == bundle; })) // else it is the same picture
+			m_textures.push_back({ bundle, load_texture(*m_game, bundle), std::move(texture), largest_side });
 	}
 
-	void c_conversion::collect_group(const std::vector<s_sub_mesh_key>& members) {
-		const auto& material = m_targets[members[0].m_target].m_materials[members[0].m_sub_mesh];
-		const auto sub_mesh = [&](const s_sub_mesh_key& key) -> const s_drawn_sub_mesh& { return m_targets[key.m_target].m_drawn.m_sub_meshes[key.m_sub_mesh]; };
-		std::map<texture_kind, std::vector<s_texture>> different; // for each member
-		size_t agreed = 0;
-		for (const auto kind : carried_textures) {
-			const auto missing = std::count_if(members.begin(), members.end(), [&](const s_sub_mesh_key& key) { return file_of(sub_mesh(key), kind).empty(); });
-			if (missing == static_cast<ptrdiff_t>(members.size()))
+	size_t c_conversion::picture_number(const std::filesystem::path& file, bool srgb) {
+		const auto [known, added] = m_picture_numbers.try_emplace({ file, srgb });
+		if (!added)
+			return known->second;
+		try {
+			auto texture = read_texture(file, srgb);
+			const auto same = std::find_if(m_pictures.begin(), m_pictures.end(), [&](const s_texture& each) { return each.m_srgb == texture.m_srgb && each.m_width == texture.m_width && each.m_levels == texture.m_levels; });
+			known->second = static_cast<size_t>(same - m_pictures.begin()) + 1;
+			if (same == m_pictures.end())
+				m_pictures.push_back(std::move(texture));
+			return known->second;
+		} catch (...) {
+			m_picture_numbers.erase(known);
+			throw;
+		}
+	}
+
+	// group: parts that have the same textures in the game
+	void c_conversion::read_pictures(const std::vector<size_t>& group) {
+		for (size_t kind = 0; kind < carried_textures.size(); ++kind) {
+			const auto file = [&](size_t part) -> const std::filesystem::path& { return file_of(sub_mesh_of(m_parts[part]), carried_textures[kind]); };
+			if (std::all_of(group.begin(), group.end(), [&](size_t part) { return file(part).empty(); }))
 				continue; // the game's stays
-			const auto bundle = texture_of(material, kind);
-			const auto& name = sub_mesh(members[0]).m_name;
+			const bool is_normal_map = carried_textures[kind] == texture_kind::normal_map;
+			const auto bundle = texture_of(*m_parts[group[0]].m_material, carried_textures[kind]);
+			const auto& name = sub_mesh_of(m_parts[group[0]]).m_name;
 			if (!bundle) {
-				if (kind == texture_kind::normal_map)
+				if (is_normal_map)
 					m_mod.m_warnings.push_back(not_supported(name, "the normal map of " + name + " is left out, the game's character has none there", false));
 				else // the importer draws it with the game's material too
 					m_mod.m_warnings.push_back(not_supported(name, name + " brings a texture that the game's part has not, the game keeps its own look there", false));
 				continue;
 			}
 			const auto original = load_texture(*m_game, *bundle);
-			std::vector<s_texture> textures;
-			bool unreadable = false;
-			for (const auto& key : members)
-				if (!file_of(sub_mesh(key), kind).empty()) {
-					try {
-						textures.push_back(read_texture(file_of(sub_mesh(key), kind), original.srgb()));
-					} catch (const s_refused& refused) {
-						if (kind != texture_kind::normal_map)
-							throw;
-						// light falls a little differently without it, the rest is the same
-						m_mod.m_warnings.push_back({ problem_kind::not_supported, refused.m_problem.m_subject, 0, "unreadable normal map: " + refused.m_problem.m_detail, false });
-						unreadable = true;
-						break;
-					}
-				}
-			if (unreadable)
+			std::vector<size_t> numbers(group.size());
+			try {
+				for (size_t i = 0; i < group.size(); ++i)
+					if (!file(group[i]).empty())
+						numbers[i] = picture_number(file(group[i]), original.srgb());
+			} catch (const s_refused& refused) {
+				if (!is_normal_map)
+					throw;
+				// light falls a little differently without it, the rest is the same
+				m_mod.m_warnings.push_back({ problem_kind::not_supported, refused.m_problem.m_subject, 0, "unreadable normal map: " + refused.m_problem.m_detail, false });
 				continue;
-
-			const bool same = !missing && std::all_of(textures.begin(), textures.end(), [&](const s_texture& each) { return each.m_levels == textures[0].m_levels; });
-			if (same) {
-				add_texture(*bundle, std::move(textures[0]));
-				++agreed;
-			} else if (std::all_of(textures.begin(), textures.end(), [&](const s_texture& each) { return has_same_picture(original, each); })) {
-				continue; // copies of the game's own, for some parts only
-			} else if (missing) {
-				throw s_refused{ not_supported(name, "some parts that share one texture in the game bring a new one and others do not") };
-			} else {
-				different.emplace(kind, std::move(textures));
+			}
+			for (size_t i = 0; i < group.size(); ++i) {
+				m_brought[group[i]][kind] = numbers[i];
+				m_parts[group[i]].m_pictures[kind] = numbers[i] && !has_same_picture(original, m_pictures[numbers[i] - 1]) ? numbers[i] : 0;
 			}
 			report(convert_stage::building_model, 0.22f);
 		}
-		if (different.empty())
+	}
+
+	void c_conversion::read_face() {
+		if (m_mod.m_face_diffuse.empty())
+			return;
+		const auto* const face = m_prefab.find("Face");
+		const auto material = face && !face->m_materials.empty() ? m_prefab.bundle_of(face->m_materials[0]) : std::nullopt;
+		const auto bundle = material ? read_material(*m_game, *material).m_diffuse : std::nullopt;
+		if (!bundle)
+			throw s_refused{ not_supported({}, "it changes the face, but the game's character has none") };
+		const size_t number = picture_number(m_mod.m_face_diffuse, load_texture(*m_game, *bundle).srgb());
+		m_whole_pictures.emplace(*bundle, number);
+		for (auto& part : m_parts)
+			if (part.m_material->m_diffuse == bundle && !part.m_pictures[0])
+				part.m_pictures[0] = number;
+	}
+
+	void c_conversion::collect_textures() {
+		// parts that have the same textures in the game, in the order they are drawn
+		std::vector<std::vector<size_t>> alike;
+		for (size_t target = 0; target < m_targets.size(); ++target) {
+			const auto& materials = m_targets[target].m_materials;
+			for (uint32_t i = 0; i < materials.size(); ++i) {
+				if (m_targets[target].m_drawn.m_sub_meshes[i].m_indices.empty())
+					continue;
+				const auto group = std::find_if(alike.begin(), alike.end(), [&](const std::vector<size_t>& each) {
+					return std::all_of(carried_textures.begin(), carried_textures.end(), [&](texture_kind kind) { return texture_of(*m_parts[each[0]].m_material, kind) == texture_of(materials[i], kind); });
+				});
+				if (group == alike.end())
+					alike.push_back({ m_parts.size() });
+				else
+					group->push_back(m_parts.size());
+				m_parts.push_back({ target, i, &materials[i] });
+			}
+		}
+		m_brought.resize(m_parts.size());
+		for (const auto& group : alike)
+			read_pictures(group);
+		read_face();
+
+		const auto groups = sharing_groups(m_parts);
+		std::vector<const std::vector<size_t>*> shared;
+		for (const auto& group : alike) {
+			const auto& all = *std::find_if(groups.begin(), groups.end(), [&](const std::vector<size_t>& each) { return std::find(each.begin(), each.end(), group[0]) != each.end(); });
+			if (want_different_pictures(m_parts, all)) {
+				if (std::find(shared.begin(), shared.end(), &all) == shared.end()) {
+					shared.push_back(&all);
+					share(all);
+				}
+				continue;
+			}
+			for (size_t kind = 0; kind < carried_textures.size(); ++kind)
+				if (const size_t number = m_brought[group[0]][kind]; number && std::all_of(group.begin(), group.end(), [&](size_t part) { return m_brought[part][kind] == number; }))
+					add_texture(*texture_of(*m_parts[group[0]].m_material, carried_textures[kind]), m_pictures[number - 1]);
+		}
+		for (const auto& [bundle, number] : m_whole_pictures)
+			add_texture(bundle, m_pictures[number - 1]);
+	}
+
+	// the first level, of a size that the game should have
+	s_texture c_conversion::limited_texture(uint32_t bundle, size_t picture) {
+		if (!picture) {
+			const auto original = load_texture(*m_game, bundle);
+			const auto blocks = original.level(0);
+			return { static_cast<uint32_t>(original.m_object.m_width), static_cast<uint32_t>(original.m_object.m_height), original.srgb(), { { blocks.begin(), blocks.end() } } };
+		}
+		const auto& texture = m_pictures[picture - 1];
+		const auto size = limited_size(texture.m_width, texture.m_height);
+		size_t level = 0;
+		while ((std::max)(texture.m_width >> level, 1u) != size.m_width || (std::max)(texture.m_height >> level, 1u) != size.m_height)
+			++level;
+		s_texture result{ size.m_width, size.m_height, texture.m_srgb };
+		if (level < texture.m_levels.size()) {
+			result.m_levels = { texture.m_levels[level] };
+			return result;
+		}
+		auto image = decode_bc7(texture.m_levels[0], texture.m_width, texture.m_height);
+		for (; level; --level)
+			image = halved(image, texture.m_srgb);
+		result.m_levels = { encode_bc7(image, m_cancel) };
+		if (m_cancel.stop_requested())
+			throw s_cancelled{};
+		return result;
+	}
+
+	// the parts want different pictures in one texture of the game
+	void c_conversion::share(const std::vector<size_t>& group) {
+		std::set<uint32_t> textures;
+		for (const size_t part : group)
+			for (const auto kind : carried_textures)
+				if (const auto bundle = texture_of(*m_parts[part].m_material, kind))
+					textures.insert(*bundle);
+		std::vector<const s_renderer*> replaced;
+		std::vector<s_drawn_mesh*> meshes;
+		for (auto& target : m_targets) {
+			replaced.push_back(target.m_renderer);
+			meshes.push_back(&target.m_drawn);
+		}
+		auto fixed = fixed_corners(*m_game, m_prefab, replaced, textures);
+		if (fixed.empty() && share_below(group))
 			return;
 
-		if (members.size() != 2 || members[0].m_target != members[1].m_target)
-			throw s_refused{ not_supported({}, "more than two parts with textures of their own share one texture in the game") };
-		if (agreed || material.m_normal_map || !different.contains(texture_kind::diffuse) || !different.contains(texture_kind::light_map))
-			throw s_refused{ not_supported({}, "two parts share their textures in the game, and only some of the new ones can be put together") };
-		auto &diffuse = different.at(texture_kind::diffuse), &light_map = different.at(texture_kind::light_map);
-		std::array<s_part_textures, 2> parts{ s_part_textures{ std::move(diffuse[0]), std::move(light_map[0]) }, s_part_textures{ std::move(diffuse[1]), std::move(light_map[1]) } };
-		for (auto& part : parts)
-			same_square(part);
+		std::map<std::pair<uint32_t, size_t>, s_texture> pictures; // the bundle counts only for the game's own
+		const auto picture = [&](uint32_t bundle, size_t number) -> const s_texture& {
+			const auto [known, added] = pictures.try_emplace({ number ? 0 : bundle, number });
+			if (added)
+				known->second = limited_texture(bundle, number);
+			return known->second;
+		};
+		const auto size_of = [&](uint32_t bundle, size_t number) {
+			const auto& each = picture(bundle, number);
+			return s_pack_source{ each.m_width, each.m_height };
+		};
 		s_problem problem;
-		auto shared = share_textures(m_targets[members[0].m_target].m_drawn, { members[0].m_sub_mesh, members[1].m_sub_mesh }, parts, problem);
+		const auto layout = lay_out(m_parts, group, std::vector<const s_drawn_mesh*>(meshes.begin(), meshes.end()), std::move(fixed), m_whole_pictures, size_of, m_cancel, problem);
+		report(convert_stage::building_model, 0.23f);
+		if (!layout)
+			throw s_refused{ problem };
+		m_mod.m_warnings.insert(m_mod.m_warnings.end(), layout->m_notes.begin(), layout->m_notes.end());
+		for (const auto& texture : layout->m_textures) {
+			std::vector<const s_texture*> used;
+			for (const auto& source : layout->m_sources) {
+				const auto kind = std::find(source.m_textures.begin(), source.m_textures.end(), texture.m_bundle);
+				used.push_back(kind == source.m_textures.end() ? nullptr : &picture(texture.m_bundle, source.m_pictures[static_cast<size_t>(kind - source.m_textures.begin())]));
+			}
+			if (layout->m_fixed) {
+				const auto whole = m_whole_pictures.find(texture.m_bundle);
+				used.push_back(&picture(texture.m_bundle, whole == m_whole_pictures.end() ? 0 : whole->second));
+			}
+			auto packed = packed_texture(layout->m_packing, used, texture.m_shift, m_cancel);
+			if (!packed)
+				throw s_cancelled{};
+			add_texture(texture.m_bundle, std::move(*packed), largest_shared_side);
+			report(convert_stage::building_model, 0.24f);
+		}
+		apply_packing(layout->m_packing, meshes, layout->m_parts);
+	}
+
+	// the simple case: what the smaller of two pictures uses fits below everything in the larger one
+	bool c_conversion::share_below(const std::vector<size_t>& group) {
+		if (group.size() != 2)
+			return false;
+		const auto &first = m_parts[group[0]], &second = m_parts[group[1]];
+		const auto& material = *first.m_material;
+		if (first.m_mesh != second.m_mesh || material.m_normal_map || second.m_material->m_normal_map || material.m_diffuse != second.m_material->m_diffuse || material.m_light_map != second.m_material->m_light_map)
+			return false;
+		std::array<s_part_textures, 2> parts;
+		std::array<uint32_t, 2> sides{};
+		for (size_t i = 0; i < 2; ++i) {
+			const auto &brought = m_brought[group[i]], &other = m_brought[group[1 - i]];
+			if (!brought[0] || !brought[1] || brought[0] == other[0] || brought[1] == other[1])
+				return false;
+			const auto &diffuse = m_pictures[brought[0] - 1], &light_map = m_pictures[brought[1] - 1];
+			sides[i] = (std::min)({ diffuse.m_width, diffuse.m_height, light_map.m_width, light_map.m_height });
+		}
+		auto& mesh = m_targets[first.m_mesh].m_drawn;
+		const std::array sub_meshes{ first.m_sub_mesh, second.m_sub_mesh };
+		if (sides[0] < 4 || sides[1] < 4 || !can_share_textures(mesh, sub_meshes, sides, { read_uv_sets(material), read_uv_sets(*second.m_material) }))
+			return false;
+		for (size_t i = 0; i < 2; ++i) {
+			parts[i] = { m_pictures[m_brought[group[i]][0] - 1], m_pictures[m_brought[group[i]][1] - 1] };
+			same_square(parts[i]);
+		}
+		s_problem problem;
+		auto shared = share_textures(mesh, sub_meshes, parts, problem);
 		if (!shared)
 			throw s_refused{ problem };
 		add_texture(*material.m_diffuse, std::move(shared->m_textures.m_diffuse));
 		add_texture(*material.m_light_map, std::move(shared->m_textures.m_light_map));
+		return true;
 	}
 
 	// sharing needs square pictures of one size for each part. the texture coordinates count from 0 to 1, so stretching changes nothing on the model
@@ -333,37 +491,6 @@ namespace rt_meshtool {
 			if (m_cancel.stop_requested())
 				throw s_cancelled{};
 		}
-	}
-
-	void c_conversion::collect_textures() {
-		// parts that have the same textures in the game, in the order they are drawn
-		std::vector<std::vector<s_sub_mesh_key>> groups;
-		for (size_t target = 0; target < m_targets.size(); ++target) {
-			const auto& materials = m_targets[target].m_materials;
-			for (uint32_t i = 0; i < materials.size(); ++i) {
-				if (m_targets[target].m_drawn.m_sub_meshes[i].m_indices.empty())
-					continue;
-				const auto group = std::find_if(groups.begin(), groups.end(), [&](const std::vector<s_sub_mesh_key>& each) {
-					const auto& other = m_targets[each[0].m_target].m_materials[each[0].m_sub_mesh];
-					return std::all_of(carried_textures.begin(), carried_textures.end(), [&](texture_kind kind) { return texture_of(other, kind) == texture_of(materials[i], kind); });
-				});
-				if (group == groups.end())
-					groups.push_back({ { target, i } });
-				else
-					group->push_back({ target, i });
-			}
-		}
-		for (const auto& group : groups)
-			collect_group(group);
-
-		if (m_mod.m_face_diffuse.empty())
-			return;
-		const auto* const face = m_prefab.find("Face");
-		const auto material = face && !face->m_materials.empty() ? m_prefab.bundle_of(face->m_materials[0]) : std::nullopt;
-		const auto bundle = material ? read_material(*m_game, *material).m_diffuse : std::nullopt;
-		if (!bundle)
-			throw s_refused{ not_supported({}, "it changes the face, but the game's character has none") };
-		add_texture(*bundle, read_texture(m_mod.m_face_diffuse, load_texture(*m_game, *bundle).srgb()));
 	}
 
 	void c_conversion::pack(uint32_t bundle, const char* role, const s_container& original, std::span<const s_bundle_file> files) {
@@ -470,7 +597,7 @@ namespace rt_meshtool {
 			const float cost = weight(each);
 			// what the mod took over from the game stays the game's
 			if (!has_same_picture(each.m_original, each.m_texture)) {
-				if (!complete_levels(each.m_texture, largest_texture, m_cancel))
+				if (!complete_levels(each.m_texture, each.m_largest_side, m_cancel))
 					throw s_cancelled{};
 				pack(each.m_bundle, "texture", each.m_original.m_content.m_container, replace_pixels(each.m_original, each.m_texture));
 			}
@@ -491,8 +618,10 @@ namespace rt_meshtool {
 	s_image c_conversion::picture_of(uint32_t bundle) {
 		const auto made = std::find_if(m_textures.begin(), m_textures.end(), [&](const s_new_texture& each) { return each.m_bundle == bundle; });
 		if (made != m_textures.end()) {
+			// one that holds the pictures of several parts is larger, each part should look as good as alone
+			const uint32_t side = (std::max)(made->m_texture.m_width, made->m_texture.m_height), wanted = card_texture * (std::max)(side / largest_texture, 1u);
 			size_t level = 0;
-			while (level + 1 < made->m_texture.m_levels.size() && (std::max)(made->m_texture.m_width, made->m_texture.m_height) >> level > card_texture)
+			while (level + 1 < made->m_texture.m_levels.size() && side >> level > wanted)
 				++level;
 			return decode_bc7(made->m_texture.m_levels[level], (std::max)(made->m_texture.m_width >> level, 1u), (std::max)(made->m_texture.m_height >> level, 1u));
 		}

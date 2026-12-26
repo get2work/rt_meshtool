@@ -256,6 +256,58 @@ namespace rt_meshtool {
 		return std::move(texture);
 	}
 
+	bool is_same_texture(std::span<const uint8_t> a, std::span<const uint8_t> b, bool srgb, bool first_level) {
+		std::array<s_dds_header, 2> headers;
+		const std::array files{ a, b };
+		s_problem ignored;
+		for (size_t i = 0; i < 2; ++i)
+			if (!read_header(files[i], {}, srgb, headers[i], ignored))
+				return false;
+		const uint32_t file_width = headers[0].m_texture.m_width, file_height = headers[0].m_texture.m_height;
+		if (file_width != headers[1].m_texture.m_width || file_height != headers[1].m_texture.m_height)
+			return false;
+		const bool scaled = scaled_sides(file_width, file_height, 0) != std::array{ file_width, file_height };
+		const auto one_level = [&](const s_dds_header& header) { return first_level || scaled || header.m_other_space ? 1u : header.m_levels; };
+		const uint32_t levels = one_level(headers[0]);
+		if (levels != one_level(headers[1]))
+			return false;
+
+		constexpr uint32_t strip = 64;
+		std::array<size_t, 2> at{ headers[0].m_pixels, headers[1].m_pixels };
+		for (uint32_t level = 0; level < levels; ++level) {
+			const uint32_t width = (std::max)(file_width >> level, 1u), height = (std::max)(file_height >> level, 1u);
+			for (uint32_t y = 0; y < height; y += strip) {
+				const uint32_t rows = (std::min)(strip, height - y);
+				std::array<std::span<const uint8_t>, 2> bytes;
+				for (size_t i = 0; i < 2; ++i) {
+					bytes[i] = files[i].subspan(at[i], static_cast<size_t>(level_size(headers[i].m_format, width, rows)));
+					at[i] += bytes[i].size();
+				}
+				if (headers[0].m_format == headers[1].m_format && headers[0].m_other_space == headers[1].m_other_space && std::ranges::equal(bytes[0], bytes[1]))
+					continue;
+				const auto is_taken = [&](const s_dds_header& header) { return header.m_format == pixel_format::bc7 && !header.m_other_space && !scaled; };
+				if (is_taken(headers[0]) && is_taken(headers[1]))
+					return false;
+				std::array<s_image, 2> pictures;
+				for (size_t i = 0; i < 2; ++i) {
+					pictures[i] = headers[i].m_format == pixel_format::bc7 ? decode_bc7(bytes[i], width, rows) : decode_level(headers[i].m_format, bytes[i], width, rows);
+					if (headers[i].m_other_space)
+						change_space(pictures[i], srgb);
+				}
+				if (!is_taken(headers[0]) && !is_taken(headers[1]) && pictures[0].m_pixels == pictures[1].m_pixels)
+					continue;
+				if (scaled)
+					return false;
+				std::array<std::vector<uint8_t>, 2> blocks;
+				for (size_t i = 0; i < 2; ++i)
+					blocks[i] = is_taken(headers[i]) ? std::vector<uint8_t>(bytes[i].begin(), bytes[i].end()) : encode_bc7(pictures[i]);
+				if (blocks[0] != blocks[1])
+					return false;
+			}
+		}
+		return true;
+	}
+
 	std::optional<s_image> read_dds_picture(std::span<const uint8_t> file, bool srgb, uint32_t most_side) {
 		s_dds_header header;
 		s_problem problem;

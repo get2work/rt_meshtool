@@ -17,6 +17,12 @@ namespace rt_meshtool {
 	std::vector<uint32_t> first_indices(const s_mesh& mesh); // where each sub-mesh starts in the index buffer
 
 	/*
+	* @param mesh - with m_game_triangles. Its parts become those of the game's mesh, without textures.
+	* @return False if they do not fit its vertices: the mesh has to stay the game's.
+	*/
+	bool take_game_triangles(const s_mesh& original, s_mod_mesh& mesh);
+
+	/*
 	* @brief The game's mesh with the triangles, vertices and weights of the mod. The skeleton and everything else stays.
 	* Throws c_data_error for a mesh whose vertices are built in another way than the mod's.
 	*/

@@ -136,6 +136,46 @@ TEST(new_mesh_refused) {
 	CHECK(replace_geometry(original, drawn).m_uv_metrics[0] == 2.f);
 }
 
+// the mod replaces the vertices only, the game draws its own triangles with them
+TEST(mesh_with_game_triangles) {
+	const auto original = made_original();
+	const auto made = [](uint32_t count) {
+		s_mod_mesh mesh;
+		mesh.m_name = "Eyes";
+		mesh.m_game_triangles = true;
+		const auto drawn = made_drawn(count);
+		mesh.m_positions = drawn.m_positions;
+		mesh.m_blends = drawn.m_blends;
+		mesh.m_colors = drawn.m_colors;
+		mesh.m_uv_sets = drawn.m_uv_sets;
+		mesh.m_uvs = drawn.m_uvs;
+		return mesh;
+	};
+	auto mesh = made(4);
+	mesh.m_positions[3].m_normal = {}; // both are repaired from the game's triangles
+	mesh.m_blends[3].m_weights = {};
+	CHECK(take_game_triangles(original, mesh) && mesh.m_parts.size() == 2);
+	if (mesh.m_parts.size() == 2) {
+		CHECK((mesh.m_parts[0].m_indices == std::vector<uint32_t>{ 0, 1, 2 }) && (mesh.m_parts[1].m_indices == std::vector<uint32_t>{ 2, 1, 3 }) && mesh.m_parts[1].m_first_index == 3);
+		CHECK(mesh.m_parts[0].m_drawn && mesh.m_parts[0].m_textures == texture_files{} && mesh.m_positions[3].m_normal[2] != 0.f && mesh.m_blends[3].m_weights[1] == .6f);
+		s_problem problem;
+		const auto drawn = drawn_mesh(mesh, first_indices(original), problem);
+		CHECK(drawn && replace_geometry(original, *drawn).m_vertex_count == 4 && replace_geometry(original, *drawn).m_indices == original.m_indices);
+	}
+	mesh = made(9); // more than the game needs
+	CHECK(take_game_triangles(original, mesh));
+
+	const auto fits = [&](const std::function<void(s_mod_mesh&)>& change) {
+		auto other = made(4);
+		change(other);
+		return take_game_triangles(original, other) || !other.m_parts.empty();
+	};
+	CHECK(fits([](s_mod_mesh&) {}));
+	CHECK(!fits([](s_mod_mesh& other) { other.m_positions.pop_back(); })); // the game's triangles need the fourth vertex
+	CHECK(!fits([](s_mod_mesh& other) { other.m_uv_sets = 1; }));
+	CHECK(!fits([](s_mod_mesh& other) { other.m_blends[2].m_bones[1] = 3; })); // the skeleton has three
+}
+
 TEST(identity) {
 	const auto id = [](std::string_view name) {
 		const auto found = identity_of(name);

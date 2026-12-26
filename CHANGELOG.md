@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Mods no longer fail because parts "have to share a texture": all of their pictures are put into one, up to 4096 x 2048 or 2048 x 4096, and scaled down with a note only if that is too small.
+- A part whose vertices a mod replaces without its triangles, like the eyes of some mods, is drawn with the game's own triangles as in the mod loader, or stays the game's with a note.
+
 ## 0.1.0 (released 2026-12-25, updated 2026-12-25)
 
 - Converts character mods for Genshin Impact, from a folder or a `.zip`: meshes with their weights, diffuse textures, light maps, normal maps and the face texture. The character is found by comparing with the installed game.

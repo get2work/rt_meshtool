@@ -240,6 +240,7 @@ TEST(atlas_moves) {
 	CHECK(other && other->m_into == 0 && turned.m_uvs == mesh.m_uvs);
 }
 
+// what does not fit below the other picture is refused here, and packed instead: see packing_after_refusals
 TEST(atlas_refusals) {
 	const std::array textures{ made_textures(64, 1), made_textures(32, 5) };
 	const auto refused = [&](s_drawn_mesh mesh, const std::array<s_part_textures, 2>& used) {

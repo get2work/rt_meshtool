@@ -86,6 +86,25 @@ namespace rt_meshtool {
 		return streams.size() == 2 && streams[0].m_stride == 40 && streams[0].m_channels == first && streams[1].m_stride == 4 + 8 * size_t{ uv_sets } && streams[1].m_channels == second;
 	}
 
+	bool take_game_triangles(const s_mesh& original, s_mod_mesh& mesh) {
+		if (!has_layout(original, mesh.m_uv_sets) || original.m_compression)
+			return false;
+		for (const auto& blend : mesh.m_blends)
+			for (size_t k = 0; k < 4; ++k)
+				if (blend.m_weights[k] > 0.f && static_cast<size_t>(blend.m_bones[k]) >= original.m_bone_hashes.size())
+					return false;
+		const auto starts = first_indices(original);
+		std::vector<s_mod_part> parts;
+		for (size_t i = 0; i < starts.size(); ++i) {
+			auto indices = sub_mesh_indices(original, original.m_sub_meshes[i]);
+			if (original.m_sub_meshes[i].m_topology != 0 || std::ranges::any_of(indices, [&](uint32_t index) { return index >= mesh.m_positions.size(); }))
+				return false;
+			parts.push_back({ mesh.m_name, starts[i], std::move(indices), {}, {}, true });
+		}
+		mesh.m_parts = std::move(parts);
+		return repair_vertices(mesh).has_value();
+	}
+
 	static std::vector<s_skin_weight> make_skin(std::span<const s_blend_vertex> blends, size_t bones) {
 		std::vector<s_skin_weight> skin(blends.size());
 		for (size_t i = 0; i < blends.size(); ++i) {

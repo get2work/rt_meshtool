@@ -116,6 +116,38 @@ TEST(mod_merged_names) {
 	CHECK(!read(work, { 1, 0, 0 }, problem));
 }
 
+// the preview compares files where the converter compares what it made of them
+TEST(texture_same) {
+	const auto picture = [](uint32_t side, uint8_t last) {
+		auto image = flat(side, side, { 128, 64, 200, 255 });
+		for (size_t i = 0; i < image.m_pixels.size(); ++i)
+			image.m_pixels[i][0] = static_cast<uint8_t>(i * 7);
+		image.m_pixels.back()[1] = last;
+		return image;
+	};
+	const auto raw = [](const s_image& image, uint32_t dxgi, bool swapped = false) {
+		auto pixels = image.m_pixels;
+		for (auto& pixel : pixels)
+			if (swapped)
+				std::swap(pixel[0], pixel[2]);
+		return made::dds(image.m_width, image.m_height, dxgi, made::view(pixels));
+	};
+	const auto a = picture(128, 3), b = picture(128, 250);
+	const auto blocks = encode_bc7(a);
+	const std::vector files{ made::dds(128, 128, 99, blocks), made::dds(128, 128, 99, encode_bc7(b)), made::dds(128, 128, 98, blocks), raw(a, 29), raw(a, 91, true), raw(b, 29), raw(a, 28),
+		write_dds([&] { s_texture all{ 128, 128, true, { blocks } }; complete_levels(all, 0); return all; }()), raw(picture(96, 3), 29), raw(picture(96, 3), 91, true), raw(picture(96, 250), 29) };
+	s_problem problem;
+	for (const bool srgb : { true, false })
+		for (const auto& first : files)
+			for (const auto& second : files) {
+				const auto x = read_dds(first, "a.dds", srgb, problem), y = read_dds(second, "b.dds", srgb, problem);
+				CHECK(x && y && is_same_texture(first, second, srgb) == (x->m_width == y->m_width && x->m_levels == y->m_levels));
+			}
+	CHECK(is_same_texture(files[0], files[3], true) && is_same_texture(files[3], files[4], true) && !is_same_texture(files[3], files[5], true));
+	CHECK(!is_same_texture(files[0], files[7], true) && is_same_texture(files[0], files[7], true, true)); // the first level alone, as for the game's own
+	CHECK(!is_same_texture(files[0], std::span(files[0]).first(200), true) && !is_same_texture({}, {}, true));
+}
+
 TEST(texture_scaled) {
 	s_problem problem;
 	const auto scales = [&](uint32_t width, uint32_t height, uint32_t want_width, uint32_t want_height, uint32_t most = 0) {

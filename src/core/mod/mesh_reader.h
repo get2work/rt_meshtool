@@ -63,7 +63,7 @@ namespace rt_meshtool {
 			const s_ini_section* m_position = nullptr;
 			const s_ini_section* m_blend = nullptr;
 			const s_ini_section* m_texcoord = nullptr;
-			const s_ini_section* m_index = nullptr;
+			const s_ini_section* m_index = nullptr; // can be missing
 			std::vector<const s_ini_section*> m_parts;
 		};
 

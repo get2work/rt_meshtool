@@ -41,6 +41,14 @@ namespace rt_meshtool {
 	std::optional<s_image> read_dds_picture(std::span<const uint8_t> file, bool srgb, uint32_t most_side);
 
 	/*
+	* @param srgb - as in read_dds.
+	* @param first_level - only this one is compared.
+	* @return If read_dds makes the same texture of both files. Of what differs only the first rows are decoded, so this is quick.
+	* Two files that are scaled count as different if their pixels differ at all.
+	*/
+	bool is_same_texture(std::span<const uint8_t> a, std::span<const uint8_t> b, bool srgb, bool first_level = false);
+
+	/*
 	* @param srgb - colours are mixed in linear light. Alpha is mixed as it is and does not weigh the colours.
 	* @brief Any sizes, with a Mitchell-Netravali filter. The same bytes on every pc, whatever the number of threads.
 	*/

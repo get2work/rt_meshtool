@@ -232,7 +232,7 @@ namespace rt_meshtool {
 				add(text.data(), text.size() * sizeof(wchar_t) + 2);
 			};
 			for (const auto& mesh : mod.m_meshes) {
-				std::vector<uint8_t> used(mesh.m_positions.size());
+				std::vector<uint8_t> used(mesh.m_positions.size(), mesh.m_game_triangles);
 				for (const auto& part : mesh.m_parts) {
 					if (!part.m_drawn || part.m_indices.empty())
 						continue;

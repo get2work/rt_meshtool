@@ -41,8 +41,8 @@ namespace rt_meshtool {
 		};
 
 		// the notes that come often, in the words of a player
-		const std::array<s_rule, 18>& rules() {
-			static const std::array<s_rule, 18> all{ {
+		const std::array<s_rule, 21>& rules() {
+			static const std::array<s_rule, 21> all{ {
 				{ "the light map of the face is left out", [](const s_problem&) { return std::string("The face's own light map is left out: the look differs slightly."); } },
 				{ "it changes shapes while the game runs", [](const s_problem&) { return std::string("The mod changes the face while the game runs, for example its mouth or eyes. That is left out, the face keeps the game's shape."); } },
 				{ "it replaces single textures", [](const s_problem&) { return std::string("The mod swaps some textures in a way this app does not carry over. Those keep the game's look."); } },
@@ -53,7 +53,10 @@ namespace rt_meshtool {
 				{ "is left out, it does not change the shape", [](const s_problem& problem) { return "A command the converted model has no use for is left out" + place(problem) + ". The shape is not affected."; } },
 				{ "it draws more triangles than its index file has", [](const s_problem& problem) { return "The mod asks for more triangles than its file has" + place(problem) + ". The missing ones are left out, as the game does."; } },
 				{ "it was scaled to", [](const s_problem& problem) { return problem.m_subject + " is " + between(problem.m_detail, "is ", ",") + " pixels, which the game cannot use. It was scaled down to " + between(problem.m_detail, "scaled to ", ".") + "."; } },
+				{ "are scaled down to fit into the one texture", [](const s_problem& problem) { return "The pictures of " + between(problem.m_detail, "the pictures of ", " are scaled down") + " are less sharp than in the mod: the game has one texture for " + between(problem.m_detail, "that the game has for ", "\n") + ", and there is no room for their full size."; } },
 				{ "normal map of", [](const s_problem& problem) { return "The normal map of " + between(problem.m_detail, "normal map of ", " is left out") + " is left out: the game's character has none there. Light falls a little differently."; } },
+				{ "the mod has new vertices for it but no triangles", [](const s_problem& problem) { return between(problem.m_detail, "", " stays the game's") + " stays the game's own: the mod changes it only in part, and that part does not fit the installed Genshin."; } },
+				{ "it replaces the vertices of the body but has no section for its triangles", [](const s_problem&) { return std::string("This mod is incomplete: it changes the points of the body, but the part that says how the body is drawn is missing. Download it again or ask its author."); } },
 				{ "does not belong to", [](const s_problem& problem) { return between(problem.m_detail, "", " is left out") + " is left out: it belongs to another character."; } },
 				{ "its values were converted so that the look stays", [](const s_problem& problem) { return problem.m_subject + " was saved in another colour format than the game uses. It was converted, so it looks as with the mod loader."; } },
 				{ "unreadable normal map", [](const s_problem& problem) { return "The normal map " + problem.m_subject + " cannot be read and is left out. Light falls a little differently."; } },

@@ -52,6 +52,11 @@ namespace rt_meshtool {
 				problem = { problem_kind::not_supported, mesh.m_name, 0, "it replaces " + known[index].m_name + " of " + result.m_model.m_character + " twice" };
 				return std::nullopt;
 			}
+			// any other mesh can stay the game's if this does not fit, but without the body there is no mod
+			if (known[index].m_name == "Body" && !mesh.m_hashes.m_index && mesh.m_first_indices.empty()) {
+				problem = { problem_kind::not_supported, mesh.m_name, 0, "it is incomplete, it replaces the vertices of the body but has no section for its triangles" };
+				return std::nullopt;
+			}
 			result.m_meshes.push_back(index);
 		}
 		if (std::ranges::all_of(result.m_meshes, [](size_t each) { return each == left_out; })) {

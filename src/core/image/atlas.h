@@ -34,6 +34,13 @@ namespace rt_meshtool {
 	};
 
 	/*
+	* @param sides - of the square pictures of the two.
+	* @param sets - for each of the two a bit for each set of texture coordinates that the game reads.
+	* @return If share_textures can put the one below the other, without a look at the pictures. For everything else there is pack.
+	*/
+	bool can_share_textures(const s_drawn_mesh& mesh, std::array<uint32_t, 2> sub_meshes, std::array<uint32_t, 2> sides, std::array<uint32_t, 2> sets);
+
+	/*
 	* @param mesh - the texture coordinates of the moved sub-mesh are changed, only after everything else went well.
 	* @param sub_meshes - two of mesh, both drawn.
 	* @param textures - for each of the two.

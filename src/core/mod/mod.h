@@ -86,6 +86,7 @@ namespace rt_meshtool {
 		std::vector<std::array<float, 2>> m_uvs; // m_uv_sets for each vertex, one vertex after the other
 		std::vector<s_mod_part> m_parts;         // by m_first_index, else in the order of the ini
 		bool m_hides_rest = false;               // true: index ranges of the game without a part are not drawn either
+		bool m_game_triangles = false;           // true: the ini has no index section, the game draws its own with these vertices. m_parts is empty then
 	};
 
 	struct s_mod {
@@ -113,6 +114,12 @@ namespace rt_meshtool {
 	* @return Nothing if it cannot be read, with the reason in problem.
 	*/
 	std::optional<std::vector<uint8_t>> read_mod_file(const std::filesystem::path& folder, const std::filesystem::path& file, s_problem& problem);
+
+	/*
+	* @brief Gives vertices without a normal or a weight those of their triangles. For a mesh with m_game_triangles, after its parts were filled in.
+	* @return How many weights were missing, nothing if no vertex has any.
+	*/
+	std::optional<size_t> repair_vertices(s_mod_mesh& mesh);
 
 	// the drawn part of a mesh, ready to be written: what no triangle uses is gone
 	struct s_drawn_sub_mesh {
