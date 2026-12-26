@@ -137,6 +137,19 @@ TEST(sharing_texts) {
 	CHECK(made.m_problem.m_text == "This mod cannot be converted: The picture of Dress repeats more often than one texture can hold, and the game has one texture for Body, Dress and Hair.");
 }
 
+TEST(sharing_too_many_pictures) {
+	const auto mesh = made_mesh(std::vector<std::pair<const char*, float>>(200, { "Part", 1.f }));
+	s_made made;
+	for (size_t i = 0; i < 200; ++i) {
+		made.m_materials.push_back(material(1, 2));
+		made.m_parts.push_back({ 0, 0, nullptr, { i + 1, 0, 0 } });
+		made.m_sizes[i + 1] = { 2048, 2048 };
+	}
+	CHECK(!made.lay_out_all(mesh));
+	explain(made.m_problem);
+	CHECK(made.m_problem.m_text.starts_with("This mod cannot be converted: The pictures of Part, Part, ") && made.m_problem.m_text.ends_with(" do not fit into the one texture that the game has for them, not even when they are scaled down."));
+}
+
 TEST(sharing_too_many_pieces) {
 	auto mesh = made_mesh({ { "Body", 1.f }, { "Dress", 1.f } });
 	auto& indices = mesh.m_sub_meshes[1].m_indices;

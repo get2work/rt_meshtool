@@ -198,6 +198,8 @@ namespace rt_meshtool {
 				"the picture of " + list_text(names[refused]) + " repeats more often than one texture can hold, and the game has one texture for " + list_text(all_names) :
 				failed == pack_failure::too_many_pieces ?
 				"the pictures of " + list_text(all_names) + " are cut into too many small pieces to put them into the one texture that the game has for them" :
+				!result.m_fixed ?
+				"the pictures of " + list_text(all_names) + " do not fit into the one texture that the game has for them, not even when they are scaled down" :
 				"the game draws other parts with the same texture, and they leave no room for " + list_text(all_names) };
 			return std::nullopt;
 		}

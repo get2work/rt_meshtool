@@ -77,9 +77,10 @@ namespace {
 
 		/*
 		* @param around - pixels. 0: only what is inside, for pictures that are used up to their edge.
+		* @param every - to look at only some of very many triangles.
 		* @brief Looks at points of every triangle and around it: there the new picture has to show what the source shows there.
 		*/
-		bool shows_the_same(double around = 3.5) const {
+		bool shows_the_same(double around = 3.5, size_t every = 1) const {
 			const auto& packing = *m_result;
 			const uint32_t across = packing.m_width / packing.m_unit, down = packing.m_height / packing.m_unit;
 			for (const auto& part : m_parts) {
@@ -96,7 +97,7 @@ namespace {
 				for (uint32_t set = 0; set < was.m_uv_sets; ++set) {
 					if (!(part.m_sets >> set & 1))
 						continue;
-					for (size_t i = 0; i < indices.size(); i += 3) {
+					for (size_t i = 0; i < indices.size(); i += 3 * every) {
 						constexpr int steps = 12;
 						for (int point = 0; point < (steps + 1) * (steps + 1) * 5; ++point) {
 							const double p = point / 5 % (steps + 1) / double{ steps }, q = point / 5 / (steps + 1) / double{ steps };
@@ -271,6 +272,93 @@ TEST(packing_shared_vertices_and_sets) {
 		for (const uint32_t index : moved.m_sub_meshes[1 - reads].m_indices) // nobody reads it there, so it stays
 			CHECK(moved.m_uvs[index * 2 + 1][1] == .2f || moved.m_uvs[index * 2 + 1][1] == .5f);
 	}
+}
+
+namespace {
+	// islands beside each other, each a grid of squares
+	void add_grids(s_drawn_mesh& mesh, uint32_t across, uint32_t down, uint32_t side, float used) {
+		s_drawn_sub_mesh part{ "Part", {}, {} };
+		for (uint32_t island = 0; island < across * down; ++island) {
+			const auto first = static_cast<uint32_t>(mesh.m_positions.size());
+			for (uint32_t i = 0; i < (side + 1) * (side + 1); ++i) {
+				const float x = used * static_cast<float>(i % (side + 1)) / static_cast<float>(side), y = used * static_cast<float>(i / (side + 1)) / static_cast<float>(side);
+				mesh.m_uvs.push_back({ (static_cast<float>(island % across) + x) / static_cast<float>(across), (static_cast<float>(island / across) + y) / static_cast<float>(down) });
+			}
+			for (uint32_t i = 0; i < side * side; ++i) {
+				const uint32_t corner = first + i / side * (side + 1) + i % side, below = corner + side + 1;
+				part.m_indices.insert(part.m_indices.end(), { corner, corner + 1, below, corner + 1, below + 1, below });
+			}
+			mesh.m_positions.resize(mesh.m_uvs.size());
+			mesh.m_blends.resize(mesh.m_uvs.size());
+			mesh.m_colors.resize(mesh.m_uvs.size());
+		}
+		mesh.m_sub_meshes.push_back(std::move(part));
+	}
+
+	s_case grids(uint32_t parts, uint32_t across, uint32_t down, uint32_t side, float used) {
+		s_case made;
+		made.m_meshes.push_back(empty_mesh());
+		for (uint32_t i = 0; i < parts; ++i) {
+			add_grids(made.m_meshes[0], across, down, side, used);
+			made.m_parts.push_back({ 0, i, i });
+			made.m_sources.push_back({ 2048, 2048 });
+		}
+		return made;
+	}
+}
+
+// ordinary parts, only many or detailed ones, that have to be scaled: that must not be too much work
+TEST(packing_detailed_parts) {
+	const auto packs = [](s_case made, uint32_t smallest, size_t every) {
+		return made.run() && !made.unscaled() && made.m_result->m_width * made.m_result->m_height == largest_shared_pixels && made.shows_the_same(0., every) &&
+			std::ranges::all_of(made.m_result->m_sources, [&](const s_pack_source& each) { return each.m_width >= smallest; });
+	};
+	CHECK(packs(grids(4, 4, 3, 50, .93f), 1024, 97)); // 60000 triangles each
+	CHECK(packs(grids(6, 4, 3, 28, .93f), 1024, 97)); // 19000
+	CHECK(packs(grids(16, 1, 1, 4, 1.f), 512, 1));    // 32
+}
+
+// very many islands in the part that stays are no work: only the others are moved
+TEST(packing_many_kept_islands) {
+	auto made = two({}, { { .1f, .1f, .4f, .4f } }, { 2048, 2048 }, { 1024, 1024 });
+	std::vector<s_box> boxes;
+	for (int i = 0; i < 40000; ++i)
+		boxes.push_back({ static_cast<float>(i) / 40000.f * .9f, .02f, static_cast<float>(i) / 40000.f * .9f + .0005f, .98f });
+	add_part(made.m_meshes[0], "Hair", boxes);
+	auto& indices = made.m_meshes[0].m_sub_meshes[2].m_indices;
+	for (size_t i = 0; i < boxes.size(); ++i) // one triangle of each
+		std::copy_n(indices.begin() + static_cast<ptrdiff_t>(i * 6), 3, indices.begin() + static_cast<ptrdiff_t>(i * 3));
+	indices.resize(boxes.size() * 3);
+	made.m_parts[0].m_sub_mesh = 2;
+	CHECK(made.run() && made.unscaled() && made.shows_the_same(0., 997));
+}
+
+// a picture larger than any that is made here stays as it is, and nothing is put on what it uses
+TEST(packing_kept_larger_than_any) {
+	auto made = two({ { 0.f, 0.f, 1.f, .7f } }, { { 0.f, 0.f, .5f, .5f } }, { 8192, 512 }, { 64, 64 });
+	CHECK(made.run() && made.unscaled() && made.m_result->m_width == 8192 && made.shows_the_same());
+}
+
+// what cannot fit is known before anything is tried
+TEST(packing_hopeless) {
+	auto made = grids(256, 1, 1, 4, 1.f);
+	CHECK(!made.run() && made.m_failed == pack_failure::no_room);
+}
+
+// a triangle over very many tiles is reserved in another way, but with a margin too
+TEST(packing_kept_tall_triangle) {
+	auto made = two({}, { { 0.f, 0.f, 1.f, .9f } }, { 256, 256 }, { 256, 256 });
+	add_part(made.m_meshes[0], "Tall", { { .3f, 0.f, .31f, 100.f } });
+	made.m_meshes[0].m_sub_meshes.erase(made.m_meshes[0].m_sub_meshes.begin());
+	made.m_parts = { { 0, 1, 0 }, { 0, 0, 1 } };
+	CHECK(made.run() && made.unscaled() && made.shows_the_same(3.5));
+}
+
+// two pieces of one picture hang together and are wider than any texture: that one has to get smaller, not the other
+TEST(packing_scales_the_wide_one) {
+	auto made = two({ { 0.f, 0.f, .5f, .4f } }, { { -.9f, .1f, .95f, .11f }, { 0.f, .1f, 1.95f, .11f } }, { 2048, 2048 }, { 2048, 2048 });
+	made.m_fixed = s_pack_fixed{ 64, 64, { { 0.f, 0.f }, { .1f, 0.f }, { 0.f, .1f } } };
+	CHECK(made.run() && made.m_result->m_sources[0] == made.m_sources[0] && made.m_result->m_sources[1].m_width < 2048 && made.shows_the_same(0.));
 }
 
 TEST(packing_too_much_work) {
