@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 (released 2026-12-28)
+
+- The Vermilion preview is larger and brighter, with smoother dragging. Choose **Enlarge** to take a closer look. Drag to rotate and tilt, switch to **Pan**, zoom with **-** and **+**, or turn on **Auto-rotate**. Click **Back** or press **Esc** to return.
+- Choose **View** beside a converted model to open its saved preview. New conversions can save a 3D view. If an older conversion shows only the front picture, convert the original mod again to enable rotation.
+- Fixed startup updates to follow GitHub release download redirects. The app shows progress and errors, checks the download against `SHA256SUMS.txt` and waits until idle to install it. If your older updater missed the release, download `rt_meshtool.exe` v0.1.2 manually.
+
 ## 0.1.1 (released 2026-12-26)
 
 - Parts that "have to share a texture" are now put into one picture, up to 4096 x 2048 or 2048 x 4096, and scaled down with a note if that is too small. A mod is still refused if these pictures repeat too often, do not fit even then, or have too many pieces.
