@@ -51,6 +51,8 @@ Write-Sample $good 'vcpkg.json' ('{ "baseline": "' + ('1' * 40) + '" }')
 Write-Sample $good 'LICENSE' ('x' * 200KB)
 Write-Sample $good 'assets/rt_meshtool.ico' ([byte[]](0, 0, 1, 0))
 Write-Sample $good 'assets/rt_meshtool.png' ([byte[]](0x89, 0x50, 0, 0))
+Write-Sample $good 'assets/preview_shenhe.png' ([byte[]](0x89, 0x50, 0, 0))
+Write-Sample $good 'assets/preview_aether.png' (New-Object byte[] 200KB)
 Write-Sample $good '.gitignore' "/build/`n"
 Write-Sample $good 'build/game.blk' 'ignored by git'
 Test-Guard 'accepts' $good '' @()
@@ -65,6 +67,8 @@ Write-Sample $bad 'mod.ini' 'x'
 Write-Sample $bad 'picture.PNG' 'x'
 Write-Sample $bad 'app.ico' ([byte[]](0, 0, 1, 0))
 Write-Sample $bad 'assets/other.png' 'x'
+Write-Sample $bad 'assets/preview_beach.png' ([byte[]](0x89, 0x50, 0, 0))
+Write-Sample $bad 'assets/preview_aether.png' (New-Object byte[] (200KB + 1))
 Write-Sample $bad 'renamed.txt' ([byte[]](0x55, 0x6e, 0x69, 0))
 Write-Sample $bad 'large.txt' ('x' * (200KB + 1))
 Write-Sample $bad 'drive.md' "fine`nD:${slash}games"
@@ -73,6 +77,7 @@ Write-Sample $bad 'user.md' "%x%${slash}Users${slash}somebody"
 Write-Sample $bad 'id.txt' "id=$number."
 Write-Sample $bad ([string][char]0x6a21 + '.txt') "id $number"
 $expected = '^a/game\.blk: this type', '^mod\.ini: this type', '^picture\.PNG: this type', '^app\.ico: this type', '^assets/other\.png: this type', '^renamed\.txt: not a text',
+	'^assets/preview_beach\.png: this type', '^assets/preview_aether\.png: larger than 200 KB',
 	'^large\.txt: larger', '^drive\.md:2: a path with a drive', '^drive2\.cpp:1: a path with a drive', '^user\.md:1: a path of a user',
 	'^id\.txt:1: a long number', '^[^a-z].*\.txt:1: a long number'
 Test-Guard 'refuses' $bad '' $expected

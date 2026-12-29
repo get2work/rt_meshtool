@@ -15,6 +15,7 @@
 #include "core/build/new_texture.h"
 #include "core/build/output.h"
 #include "core/build/prefab.h"
+#include "core/build/saved_preview.h"
 #include "core/build/sharing.h"
 #include "core/game/hash.h"
 #include "core/game/smoothing.h"
@@ -100,6 +101,7 @@ namespace rt_meshtool {
 			std::vector<uint32_t> m_variant_prefabs; // the element forms' prefabs, for the manifest hashes
 			std::vector<s_manifest_bundle> m_bundles;
 			c_writer m_block;
+			byte_buffer m_preview;
 		};
 	}
 
@@ -659,6 +661,11 @@ namespace rt_meshtool {
 			}
 			drawn.push_back(&shape);
 		}
+		m_preview = encode_preview(drawn, m_cancel);
+		if (m_cancel.stop_requested())
+			throw s_cancelled{};
+		if (m_preview.empty())
+			m_mod.m_warnings.push_back(not_supported({}, "only the front picture could be saved for this model", false));
 		return write_png(draw_shapes(drawn, card_side));
 	}
 
@@ -699,6 +706,8 @@ namespace rt_meshtool {
 		}
 		const auto block = m_block.take();
 		manifest.m_files = { { std::string(model_name), block.size(), sha256(block) }, { std::string(card_name), card.size(), sha256(card) } };
+		if (!m_preview.empty())
+			manifest.m_files.push_back({ std::string(saved_preview_name), m_preview.size(), sha256(m_preview) });
 		manifest.m_bundles = m_bundles;
 		const auto text = manifest_text(manifest);
 		if (!parse_manifest(text))
@@ -709,10 +718,14 @@ namespace rt_meshtool {
 			if (problem)
 				throw s_refused{ *problem };
 		};
-		check(output.prepare(block.size() + card.size() + text.size()));
+		check(output.prepare(block.size() + card.size() + m_preview.size() + text.size()));
 		check(output.write(std::string(model_name), block));
 		report(convert_stage::saving, 0.98f);
 		check(output.write(std::string(card_name), card));
+		if (!m_preview.empty()) {
+			report(convert_stage::saving, 0.985f);
+			check(output.write(std::string(saved_preview_name), m_preview));
+		}
 		report(convert_stage::saving, 0.99f);
 		// the last one: without it nobody takes the folder for a model
 		check(output.write(std::string(manifest_name), byte_view(reinterpret_cast<const uint8_t*>(text.data()), text.size())));

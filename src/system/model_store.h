@@ -16,7 +16,7 @@ namespace rt_meshtool {
 		std::filesystem::path m_folder;
 		s_manifest m_manifest;
 		uint64_t m_bytes = 0;
-		bool m_damaged = false; // a file is missing or has another size. its content is not compared
+		bool m_damaged = false; // a file other than the optional preview is missing or has another size. contents are not compared
 	};
 
 	std::vector<s_model> list_models(const std::filesystem::path& models); // by character, then by name

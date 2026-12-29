@@ -2,12 +2,14 @@
 #pragma once
 #include <flashgui/renderer.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -16,9 +18,8 @@
 #include "core/convert.h"
 
 /*
-* @brief Pictures of the mod that is open, with any of its options, drawn on a thread of their own in the order the page asks for them
-* in a frame. What the page no longer asks for is dropped, a picture that is drawn already stays until the next mod. Belongs to one
-* renderer and ends before it.
+* @brief One rotating picture and a cache of option cards, drawn on one worker.
+* Belongs to one renderer and ends before it.
 */
 class c_preview_pictures {
 public:
@@ -34,35 +35,43 @@ public:
 	/*
 	* @param mod - empty: none. Another serial is another mod, also in the same folder.
 	* @param keep - held as long as pictures of this mod are drawn.
+	* @param linked - use the loaded mod's opener instead of the saved model's. Only the function pointer is copied.
 	*/
-	void begin_frame(const std::filesystem::path& mod, const std::filesystem::path& game, uint32_t serial, std::shared_ptr<void> keep);
+	void begin_frame(const std::filesystem::path& mod, const std::filesystem::path& game, uint32_t serial, std::shared_ptr<void> keep,
+		const c_preview_pictures* linked = nullptr);
 
 	struct s_shown {
 		fgui::image_handle m_image{}; // empty: not yet, or m_failed
 		bool m_failed = false;
 		std::string m_text;           // why it failed, for the user
+		float m_retry_after = -1.f;   // seconds to retry an upload, negative: none
 	};
 
 	/*
 	* @param side - logical units of the square.
-	* @brief Asks for it in this frame. The first asked is drawn first.
+	* @param request - false: only show a picture already here.
+	* @brief The cards, and once a frame the large picture with angles in degrees.
+	* Keeps the latest picture for the same options across angle and resolution changes.
 	*/
-	s_shown get(const std::vector<int>& options, float side);
-	s_shown get(const std::vector<int>& options, float side, float yaw, float pitch); // degrees, quantized to 3
+	s_shown get(const std::vector<int>& options, float side, bool request = true);
+	s_shown get(const std::vector<int>& options, float side, float yaw, float pitch, bool request = true,
+		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 	void end_frame(); // hands what was asked for to the worker
-	bool available() const { return m_open != nullptr; }
+	bool available() const { return m_open && !m_mod.empty(); }
 
 private:
 	struct s_job {
-		std::string m_key;
+		std::string m_key; // empty for the rotating picture
 		std::vector<uint32_t> m_options;
 		uint32_t m_pixels = 0;
 		float m_yaw = 0.f, m_pitch = 0.f;
+
+		bool same_view(const s_job& other) const { return m_pixels == other.m_pixels && m_options == other.m_options; }
+		bool operator==(const s_job&) const = default;
 	};
 	struct s_done {
-		uint32_t m_serial = 0;
-		std::string m_key;
+		s_job m_job;
 		rt_meshtool::s_preview m_preview;
 	};
 	struct s_entry {
@@ -72,8 +81,11 @@ private:
 		uint32_t m_frame = 0;
 	};
 
+	s_job job_for(const std::vector<int>& options, float side) const;
+	s_shown upload(const rt_meshtool::s_preview& preview);
 	void work(std::stop_token stop);
 	void take_done();
+	void forget_large();
 	void forget_all();
 
 	fgui::c_renderer& m_renderer;
@@ -82,22 +94,29 @@ private:
 
 	// the thread of the window
 	std::unordered_map<std::string, s_entry> m_entries;
-	std::vector<s_job> m_asked, m_sent;
+	std::vector<s_job> m_asked;
+	std::optional<s_job> m_turn, m_last;
+	s_shown m_large;
+	std::optional<s_done> m_retry;
+	std::chrono::steady_clock::time_point m_retry_at;
+	rt_meshtool::s_preview m_pixels; // some sources return the same picture for every angle
 	uint32_t m_serial = 0, m_frame = 0;
-	std::filesystem::path m_mod;
+	std::filesystem::path m_mod, m_game;
 
 	// shared with the worker
 	std::mutex m_lock;
 	std::condition_variable_any m_changed;
 	struct s_wanted {
 		std::filesystem::path m_mod, m_game;
-		uint32_t m_serial = 0;
+		uint64_t m_revision = 0;
+		rt_meshtool::open_preview_function* m_open = nullptr;
 		std::shared_ptr<void> m_keep;
-		std::vector<s_job> m_jobs;
+		std::vector<s_job> m_cards;
+		std::optional<s_job> m_latest;
 	} m_wanted;
 	std::vector<s_done> m_done;
-	uint32_t m_forget = 0;        // one more when an entry was evicted: the worker may draw its key again
-	std::string m_drawing;          // key of the picture on the worker
+	std::optional<s_done> m_ready;
+	std::optional<s_job> m_drawing;
 	std::stop_source m_stop_drawing;
 
 	std::jthread m_thread; // the last member

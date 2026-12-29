@@ -21,6 +21,7 @@ public:
 	void style(fgui::c_ui_context& ui); // once. the ui keeps a pointer to this object
 
 	void begin_frame(fgui::c_ui_context& ui);
+	void retry_failed_cards() { m_cards.retry_failed(); }
 
 	/*
 	* @param seconds - since the last frame.
@@ -49,10 +50,10 @@ public:
 	bool name_field(fgui::c_ui_key key, std::string& value, const fgui::s_ui_text_field_desc& desc);
 
 	/*
-	* @return true if it was clicked. Only a card with a picture can be.
+	* @return true if it was clicked. The fallback initial opens the viewer too.
 	*/
 	bool card(fgui::c_ui_key key, const std::filesystem::path& file, const std::string& content, std::string_view name, float side);
-	fgui::image_handle card_image(const std::filesystem::path& file, const std::string& content, float side) { return m_cards.get(file, content, side); }
+	fgui::image_handle card_image(const std::filesystem::path& file, const std::string& content) { return m_cards.large(file, content); }
 
 	struct s_option_card {
 		std::string_view m_name;
@@ -72,7 +73,8 @@ public:
 	/*
 	* @param waiting - true: it is being drawn. Without image and waiting: why stands in it.
 	*/
-	void picture_plate(const fgui::s_rectf& bounds, fgui::image_handle image, bool waiting, std::string_view why);
+	void picture_plate(const fgui::s_rectf& bounds, fgui::image_handle image, bool waiting, std::string_view why,
+		float zoom, fgui::s_pointf offset, bool active);
 
 	std::string shortened(std::string_view path, float room);
 

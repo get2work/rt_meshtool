@@ -2,7 +2,6 @@
 // the mod that was read: its picture, its choices as cards, and what a conversion left out
 #include "app/page.h"
 
-#include <flashgui.h>
 #include <flashgui/input.h>
 
 #include <algorithm>
@@ -11,133 +10,58 @@
 using namespace fgui;
 using namespace rt_meshtool;
 
-static constexpr float name_width = 100.f;    // as in page.cpp
-static constexpr float guessed_width = 700.f; // of a group's content, before it was measured once
+static constexpr float name_width = 108.f;    // as in page.cpp
 static constexpr int most_cards = 5;          // in one line: a row has eight tracks
 static constexpr size_t shown_notes = 3;
 
-static constexpr float turn_per_pixel = 0.6f; // degrees of yaw for one pixel of drag
-static constexpr float pitch_per_pixel = 0.4f;
-static constexpr float most_pitch = 35.f;     // degrees either way
-static constexpr float spin_speed = 15.f;     // degrees a second on its own
-static constexpr float spin_step = 3.f;       // degrees, one render
-static constexpr float resume_after = 2.5f;   // seconds of idle before it turns on its own
-
 // a row has to know its tracks before its first child
-static c_ui_scope card_row(c_ui_context& ui, c_ui_key key, int cards, float card, float picture) {
-	const auto name = s_ui_track::fixed(name_width), each = s_ui_track::fixed(card), rest = s_ui_track::flex(), slot = s_ui_track::fixed(picture);
+static c_ui_scope card_row(c_ui_context& ui, c_ui_key key, int cards, float card) {
+	const auto name = s_ui_track::fixed(name_width), each = s_ui_track::fixed(card), rest = s_ui_track::flex();
 	switch (cards) {
-	case 1: return ui.row(key, { name, each, rest, slot });
-	case 2: return ui.row(key, { name, each, each, rest, slot });
-	case 3: return ui.row(key, { name, each, each, each, rest, slot });
-	case 4: return ui.row(key, { name, each, each, each, each, rest, slot });
-	default: return ui.row(key, { name, each, each, each, each, each, rest, slot });
+	case 1: return ui.row(key, { name, each, rest });
+	case 2: return ui.row(key, { name, each, each, rest });
+	case 3: return ui.row(key, { name, each, each, each, rest });
+	case 4: return ui.row(key, { name, each, each, each, each, rest });
+	default: return ui.row(key, { name, each, each, each, each, each, rest });
 	}
 }
 
 void c_page::draw_choices() {
 	const auto& found = m_status->m_inspection;
 	const auto& metrics = m_ui->metrics();
-	const float width = m_inner_width > 0.f ? m_inner_width : guessed_width, gap = metrics.m_control_gap;
-	const float picture_side = std::floor(std::clamp(width * 0.3f, 120.f, 240.f));
-	const float card = width < 640.f ? 64.f : 76.f;
-	const int per_line = std::clamp(static_cast<int>((width - name_width - picture_side - 2.f * gap) / (card + gap)), 1, most_cards);
+	const float card = 104.f;
+	const int per_line = std::clamp(static_cast<int>((m_group_room - name_width - metrics.m_control_gap) / (card + metrics.m_control_gap)), 1, most_cards);
 	auto& options = m_form->m_options;
 	const size_t count = (std::min)(found.m_variants.size(), options.size());
 	const bool previews = m_previews && m_previews->available();
 
-	// turn the large preview: a drag on it, or slowly on its own while idle
-	const auto now = std::chrono::steady_clock::now();
-	const float seconds = m_last_turn.time_since_epoch().count() ? std::chrono::duration<float>(now - m_last_turn).count() : 0.f;
-	m_last_turn = now;
-	const auto& mouse = fgui::input.state();
-	if (m_dragging && !mouse.mouse_down[0]) {
-		m_dragging = false;
-		m_idle = 0.f;
-	}
-	if (m_dragging) {
-		const float scale = m_ui->renderer().dpi_scale();
-		m_yaw += static_cast<float>(mouse.mouse_delta.x) * turn_per_pixel / scale;
-		m_pitch = std::clamp(m_pitch - static_cast<float>(mouse.mouse_delta.y) * pitch_per_pixel / scale, -most_pitch, most_pitch);
-		m_idle = 0.f;
-	} else {
-		m_idle += seconds;
-	}
-	const bool was_visible = m_preview_visible;
-	m_preview_visible = false;
-	m_turn_after = -1.f;
-	const bool alive = previews && was_visible && fgui::window->state().m_focused && m_open == dialog::none && !m_status->locked();
-	if (alive && !m_dragging) {
-		if (m_idle >= resume_after) {
-			m_yaw += spin_speed * (std::min)(seconds, 1.f);
-			m_turn_after = spin_step / spin_speed;
-		} else {
-			m_turn_after = resume_after - m_idle;
-		}
-	}
-
-	// the large one first, the worker draws in the order of asking
-	c_preview_pictures::s_shown large;
-	if (previews) {
-		if (m_large_serial != m_status->m_mod_serial) {
-			m_large_serial = m_status->m_mod_serial;
-			m_large_kept = false;
-		}
-		large = m_previews->get(options, picture_side, m_yaw, m_pitch);
-		if (large.m_image) {
-			m_large_options.assign(options.begin(), options.end());
-			m_large_yaw = m_yaw;
-			m_large_pitch = m_pitch;
-			m_large_kept = true;
-		} else if (!large.m_failed && m_large_kept) {
-			const auto kept = m_previews->get(m_large_options, picture_side, m_large_yaw, m_large_pitch);
-			if (kept.m_image)
-				large.m_image = kept.m_image; // the last picture stays while the next angle is drawn
-		}
-	}
-
-	s_rectf picture{};
-	float bottom = 0.f;
-	const auto slot = [&](c_ui_key key) {
-		const auto item = m_ui->item(key, ui_role::none, { picture_side, 0.f });
-		if (picture.empty())
-			picture = s_rectf::from_extent({ item.m_bounds.m_left, item.m_bounds.m_top }, { picture_side, picture_side });
-		bottom = item.m_bounds.m_bottom;
-		if (item.m_visible)
-			m_preview_visible = true;
-		if (item.m_active && mouse.mouse_down[0])
-			m_dragging = true;
-	};
-
-	if (const auto row = m_ui->row("character", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::content(), s_ui_track::flex(), s_ui_track::fixed(picture_side) })) {
+	const bool active = interactive() && !m_covered;
+	if (const auto row = m_ui->row("character", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::content(), s_ui_track::flex() })) {
 		name_cell("Character");
 		m_widgets->label(found.m_character);
 		name_cell("Outfit");
 		m_widgets->label(found.m_outfit);
-		slot("picture");
 	}
 	bool hidden = false;
-	if (const auto row = m_ui->row("name", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::fixed(picture_side) })) {
+	if (const auto row = m_ui->row("name", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
 		name_cell("Name");
 		s_ui_text_field_desc field;
 		field.m_live = true; // the button wants to know at once whether there is a name
 		field.m_max_bytes = 90;
 		field.m_hint = "The name in the list of models";
 		hidden = m_widgets->name_field("name", m_form->m_name, field);
-		slot("beside name");
 	}
 	if (hidden) {
-		const auto row = m_ui->row("shown as", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::fixed(picture_side) });
+		const auto row = m_ui->row("shown as", { s_ui_track::fixed(name_width), s_ui_track::flex() });
 		m_ui->space(0.f);
 		message({ message_level::note, "Shown as: " + m_form->m_name });
-		slot("beside shown");
 	}
 
 	const auto id = m_ui->push_id("variants");
 	for (size_t i = 0; i < count; ++i) {
 		const auto& variant = found.m_variants[i];
 		const int total = static_cast<int>(variant.m_options.size());
-		const auto row = card_row(*m_ui, i, per_line, card, picture_side);
+		const auto row = card_row(*m_ui, i, per_line, card);
 		for (int first = 0; first < total; first += per_line) {
 			if (first == 0) {
 				// at the top of its cards, not in the middle of them
@@ -158,7 +82,7 @@ void c_page::draw_choices() {
 				}
 				auto with = options;
 				with[i] = j;
-				const auto shown = previews ? m_previews->get(with, card - 8.f) : c_preview_pictures::s_shown{};
+				const auto shown = previews ? m_previews->get(with, card - 8.f, active) : c_preview_pictures::s_shown{};
 				c_widgets::s_option_card face;
 				face.m_name = variant.m_options[static_cast<size_t>(j)];
 				face.m_image = shown.m_image;
@@ -169,22 +93,8 @@ void c_page::draw_choices() {
 					options[i] = j;
 			}
 			m_ui->space(0.f);
-			slot(first);
 		}
 	}
-
-	// the picture is higher than what stands beside it
-	if (!picture.empty() && bottom + gap < picture.m_bottom) {
-		const auto row = m_ui->row("below picture", { s_ui_track::flex(), s_ui_track::fixed(picture_side) });
-		m_ui->space(0.f);
-		const auto rest = m_ui->item("rest", ui_role::none, { picture_side, picture.m_bottom - bottom - metrics.m_row_gap });
-		if (rest.m_visible)
-			m_preview_visible = true;
-		if (rest.m_active && mouse.mouse_down[0])
-			m_dragging = true;
-	}
-	if (!picture.empty())
-		m_widgets->picture_plate(picture, large.m_image, previews && !large.m_failed, previews ? std::string_view(large.m_text) : "No preview in this version.");
 }
 
 void c_page::draw_notes() {
@@ -208,27 +118,169 @@ void c_page::draw_notes() {
 }
 
 void c_page::show_card(const s_model& model) {
-	const auto& files = model.m_manifest.m_files;
-	const auto card = std::find_if(files.begin(), files.end(), [](const s_manifest_file& file) { return file.m_name == "card.png"; });
-	if (card == files.end())
-		return;
-	m_card_file = model.m_folder / "card.png";
-	m_card_hash = card->m_sha256;
+	m_folder = model.m_folder;
+	m_revision = revision(model);
 	m_card_name = model.m_manifest.m_name;
-	m_wanted = dialog::card;
+	m_card_hash.clear();
+	for (const auto& file : model.m_manifest.m_files)
+		if (file.m_name == card_name)
+			m_card_hash = file.m_sha256;
+	m_saved_turn = {};
+	m_card_only = false;
+	++m_saved_serial;
+	m_view = viewer::saved;
 }
 
-void c_page::draw_card() {
-	const float side = std::clamp(m_ui->renderer().target_size().m_y - 160.f, 160.f, 400.f);
-	const auto item = m_ui->item("large", ui_role::none, { 0.f, side });
-	const float left = (item.m_bounds.m_left + item.m_bounds.m_right - side) * 0.5f;
-	m_widgets->picture_plate(s_rectf::from_extent({ left, item.m_bounds.m_top }, { side, side }), m_widgets->card_image(m_card_file, m_card_hash, side), false,
-		"The picture could not be read.");
-	m_ui->space(4.f);
-	const auto row = m_ui->row("answers", { s_ui_track::flex(), s_ui_track::fixed(84.f) });
-	s_ui_label_desc name;
-	name.m_semibold = true;
-	m_widgets->label(m_card_name, name);
-	if (button("close", "Close", action::none))
-		m_ui->close_popup();
+void c_page::draw_viewer() {
+	const bool saved = m_view == viewer::saved;
+	bool back = false;
+	if (const auto row = m_ui->row("title", { s_ui_track::fixed(100.f), s_ui_track::fixed(44.f), s_ui_track::flex() })) {
+		back = button("back", "Back", action::none, true);
+		name_cell("Esc");
+		const auto size = m_ui->override_metric(&s_ui_metrics::m_text, m_ui->metrics().m_text_title);
+		m_widgets->label(saved ? m_card_name : m_form->m_name, { .m_semibold = true });
+	}
+	if (!saved) {
+		draw_preview(m_turn, m_previews, m_form->m_options);
+	} else {
+		const auto& rows = m_status->m_models;
+		const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& each) { return each.m_model.m_folder == m_folder; });
+		if (row == rows.end() || revision(row->m_model) != m_revision || m_folder.empty()) {
+			message({ message_level::warning, "This model changed or was removed. Go back to the list and choose a model." });
+		} else {
+			const auto& manifest = row->m_model.m_manifest;
+			const bool embedded = std::any_of(manifest.m_files.begin(), manifest.m_files.end(), [](const auto& file) { return file.m_name == "preview.bin"; });
+			std::vector<int> options;
+			std::string_view note;
+			if (m_saved && !m_card_only) {
+				if (embedded) {
+					m_saved->begin_frame(m_folder, {}, m_saved_serial, {});
+					m_saved_frame = true;
+				} else if (m_previews && m_previews->available() && m_status->m_mod_state == mod_state::ready &&
+					m_status->m_game >= 0 && static_cast<size_t>(m_status->m_game) < m_status->m_games.size()) {
+					if (auto matched = linked_options(manifest, m_status->m_inspection)) {
+						options = std::move(*matched);
+						const auto& game = m_status->m_games[static_cast<size_t>(m_status->m_game)];
+						m_saved->begin_frame(m_status->m_mod_folder, game.m_folder, m_mod_serial, m_status->m_mod_keep, m_previews);
+						m_saved_frame = true;
+						note = "Loaded mod with saved choices, not verified. Convert again to save a 3D preview.";
+					}
+				}
+			}
+			const bool live = m_saved_frame && m_saved->available();
+			if (!live)
+				note = m_card_only || embedded ? "3D preview unavailable. Showing the card only. Convert again to restore rotation." :
+					"Static card. Load the original mod or convert again to enable rotation.";
+			const auto id = m_ui->push_id(m_saved_serial);
+			draw_preview(m_saved_turn, live ? m_saved : nullptr, options, note);
+		}
+	}
+	if (interactive() && !m_covered && (back || m_ui->renderer().input().state().key_pressed[VK_ESCAPE]))
+		m_view = viewer::none;
+}
+
+void c_page::draw_preview(s_preview_turn& turn, c_preview_pictures* source, const std::vector<int>& options, std::string_view note) {
+	auto& ui = *m_ui;
+	auto& renderer = ui.renderer();
+	const auto target = renderer.target_size();
+	const auto& metrics = ui.metrics();
+	const bool full = enlarged(), saved = m_view == viewer::saved;
+	const bool live = source && source->available();
+	const bool active = interactive() && !m_covered;
+	const auto off = ui.disabled(!active);
+	const bool inline_hint = full && target.m_x >= 680.f;
+	const auto hint = [&] {
+		s_ui_label_desc text;
+		text.m_color = ui_color::text_secondary;
+		text.m_align = inline_hint ? ui_align::end : ui_align::start;
+		ui.label(turn.m_pan || !live ? "Drag to pan" : "Drag to rotate and tilt", text);
+	};
+	if (const auto row = ui.row("tools", { s_ui_track::fixed(122.f), s_ui_track::fixed(62.f), s_ui_track::fixed(42.f),
+		s_ui_track::fixed(54.f), s_ui_track::fixed(42.f), s_ui_track::fixed(78.f), s_ui_track::flex() })) {
+		{
+			const auto disabled = ui.disabled(!live, "A 3D preview is needed to rotate");
+			bool playing = live && turn.m_playing;
+			if (ui.checkbox("auto", "Auto-rotate", playing).m_changed) {
+				turn.m_playing = playing;
+				turn.m_elapsed = 0.;
+				turn.pause();
+			}
+			if (button("pan", "Pan", action::none, turn.m_pan || !live)) {
+				turn.m_pan = !turn.m_pan;
+				turn.pause();
+			}
+			ui.tooltip("Switch between panning and rotating");
+		}
+		{
+			const auto disabled = ui.disabled(turn.m_zoom <= 50);
+			if (button("out", "-", action::none))
+				turn.zoom(-25);
+			ui.tooltip("Zoom out");
+		}
+		ui.label(std::to_string(turn.m_zoom) + "%", { .m_align = ui_align::center });
+		{
+			const auto disabled = ui.disabled(turn.m_zoom >= 400);
+			if (button("in", "+", action::none))
+				turn.zoom(25);
+			ui.tooltip("Zoom in");
+		}
+		if (button("reset", "Reset", action::none))
+			turn.reset();
+		if (inline_hint)
+			hint();
+	}
+	if (!full) {
+		const auto row = ui.row("more", { s_ui_track::flex(), s_ui_track::fixed(112.f) });
+		hint();
+		if (button("enlarge", "Enlarge", action::none, true))
+			m_view = viewer::mod;
+	} else if (!inline_hint) {
+		hint();
+	}
+	if (!note.empty())
+		ui.label(note, { .m_color = ui_color::status_warning, .m_small = true });
+
+	const float rows = (inline_hint ? 2.f : 3.f) + (note.empty() ? 0.f : 1.f);
+	const float room = target.m_y - 32.f - rows * (metrics.m_row + metrics.m_row_gap);
+	const float normal = std::clamp(target.m_y - (m_split ? 246.f : 196.f), 260.f, (std::max)(m_group_room, 260.f));
+	const auto item = ui.item("canvas", ui_role::none, { 0.f, full ? (std::max)(room, 140.f) : normal });
+	if (!item.m_visible)
+		return;
+	const float side = static_cast<float>((std::min)(item.m_bounds.width(), item.m_bounds.height()));
+	if (!(side > 0.f))
+		return;
+	const auto& mouse = renderer.input().state();
+	const bool dragging = active && item.m_active && item.m_hovered && mouse.mouse_down[0] && item.m_bounds.contains(renderer.logical_mouse_position());
+	const bool card = saved && !live;
+	if (card) {
+		turn.m_pan = true;
+		turn.m_playing = false;
+	}
+	if ((live || card) && interactive()) {
+		const float scale = renderer.dpi_scale();
+		m_turn_after = turn.advance(std::chrono::steady_clock::now(), dragging, static_cast<float>(mouse.mouse_delta.x) / scale,
+			static_cast<float>(mouse.mouse_delta.y) / scale, m_covered, side);
+	}
+	const float zoom = static_cast<float>(turn.m_zoom) / 100.f;
+	c_preview_pictures::s_shown shown;
+	if (live) {
+		shown = source->get(options, turn.resolution(side, renderer.dpi_scale()), turn.m_yaw, turn.m_pitch, active);
+		if (active && shown.m_retry_after >= 0.f) {
+			if (!dragging)
+				turn.pause();
+			m_turn_after = shown.m_retry_after;
+		} else if (active && shown.m_failed && !dragging) {
+			m_turn_after.reset();
+			if (saved) {
+				m_card_only = true;
+				m_turn_after = 0.f;
+			}
+		}
+	} else if (card) {
+		shown.m_image = m_widgets->card_image(m_folder / "card.png", m_card_hash);
+		shown.m_text = "The card could not be read. Convert this model again.";
+	} else {
+		shown.m_text = "No preview available.";
+	}
+	m_widgets->picture_plate(item.m_bounds, shown.m_image, live && !shown.m_failed, shown.m_text, zoom, turn.m_offset, dragging);
 }

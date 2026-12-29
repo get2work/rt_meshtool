@@ -146,5 +146,6 @@ namespace rt_meshtool {
 	inspect_function inspect;
 	convert_function convert;
 	open_preview_function open_preview;
+	open_preview_function open_saved_preview; // model folder, second path unused. draw with empty options
 	preview_function preview;
 }

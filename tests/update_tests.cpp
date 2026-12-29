@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test.h"
 
+#include <atomic>
 #include <fstream>
 #include <string>
 
@@ -51,6 +52,19 @@ TEST(update_release) {
 	CHECK(release && release->m_tag == "v0.2.0");
 	CHECK(release && release->m_exe.ends_with("/rt_meshtool.exe"));
 	CHECK(release && release->m_sums.ends_with("/SHA256SUMS.txt"));
+	const auto changed = [&](std::string_view from, std::string_view to) {
+		return std::string(json).replace(json.rfind(from), from.size(), to);
+	};
+	CHECK(!parse_release(changed("get2work", "other")));
+	CHECK(!parse_release(changed("v0.2.0", "v0.3.0")));
+	CHECK(!parse_release(changed("SHA256SUMS.txt", "rt_meshtool.exe")));
+	CHECK(!parse_release(changed("https://github.com", "https://objects.githubusercontent.com")));
+	CHECK(!parse_release(changed("https://github.com", "http://github.com")));
+	CHECK(!parse_release(changed("https://github.com", "https://github.com@evil.com")));
+	CHECK(!parse_release(changed("https://github.com", "https://github.com/other/..")));
+	CHECK(!parse_release(changed("SHA256SUMS.txt", "SHA256SUMS.txt?x")));
+	CHECK(!parse_release(changed("tag_name", R"(draft":true,"tag_name)")));
+	CHECK(!parse_release(changed("tag_name", R"(prerelease":true,"tag_name)")));
 	CHECK(!parse_release("{}"));
 	CHECK(!parse_release("not json"));
 	CHECK(!parse_release(R"({"tag_name":"v0.2.0","assets":[{"name":"rt_meshtool.exe","browser_download_url":"https://github.com/x"}]})")); // no sums
@@ -60,6 +74,14 @@ TEST(update_release) {
 TEST(update_url) {
 	CHECK(allowed_url("https://github.com/get2work/rt_meshtool/releases/download/v0.2.0/rt_meshtool.exe"));
 	CHECK(allowed_url("https://objects.githubusercontent.com/github-production-release-asset/x"));
+	CHECK(allowed_url("https://release-assets.githubusercontent.com/github-production-release-asset/x?sig=a%2Bb%3D&sp=r"));
+	CHECK(!allowed_url("https://release-assets.githubusercontent.com.evil.com/x"));
+	CHECK(!allowed_url("https://evil.com@release-assets.githubusercontent.com/x"));
+	CHECK(!allowed_url("https://release-assets.githubusercontent.com:8443/x"));
+	CHECK(!allowed_url("http://release-assets.githubusercontent.com/x"));
+	CHECK(!allowed_url("https://release-assets.githubusercontent.com/x#y"));
+	CHECK(!allowed_url("https://release-assets.githubusercontent.com/x\r\n"));
+	CHECK(!allowed_url("https://github.com/x" + std::string(1, '\0') + "y"));
 	CHECK(allowed_url("https://GITHUB.COM/x"));
 	CHECK(allowed_url("https://github.com:443/x"));
 	CHECK(!allowed_url("http://github.com/x"));
@@ -92,6 +114,7 @@ TEST(update_sums) {
 	CHECK(sums_hash(abc + "rt_meshtool.exe\n", "rt_meshtool.exe").empty()); // no space after the hash
 	CHECK(sums_hash(abc + "  \n", "rt_meshtool.exe").empty()); // no name after the spaces
 	CHECK(update_matches("abc", sums));
+	CHECK(!update_matches("abc", sums + std::string(64, '0') + "  rt_meshtool.exe\n"));
 	CHECK(!update_matches("abd", sums)); // one bit off
 	CHECK(!update_matches("abc", ""));
 	CHECK(!update_matches("abc", std::string(64, '0') + "  rt_meshtool.exe\n"));
@@ -168,4 +191,127 @@ TEST(update_opt_out) {
 	CHECK(off.status().m_update_message.m_text.empty());
 	c_session done({}, work, true, "v0.2.0");
 	CHECK(done.status().m_update_message.m_text == "Updated to v0.2.0.");
+}
+
+TEST(update_verify_again) {
+	const auto exe = work / "test.exe";
+	write_bytes(exe, "original");
+	std::stop_source stop;
+	stop.request_stop();
+	CHECK(fetch_update(exe, "0.1.0", stop.get_token()).m_state == update_state::check_failed);
+	CHECK(!fs::exists(new_program(exe)));
+
+	const auto hash = sha256(byte_view(reinterpret_cast<const uint8_t*>("abc"), 3));
+	const s_update staged{ update_state::ready, "v0.2.0", new_program(exe), hash };
+	write_bytes(staged.m_file, "abd");
+	CHECK(install_update(exe, staged, {}) == install_result::failed);
+	CHECK(read_bytes(exe) == "original" && !fs::exists(old_program(exe)));
+	CHECK(fs::exists(staged.m_file)); // the bad bytes never moved
+}
+
+namespace rt_meshtool {
+	// exercise the session with local worker completions, never a network check or an executable
+	struct s_update_test {
+		static void reenable(const fs::path& work) {
+			std::atomic_int wakes{};
+			c_session app({}, work, true);
+			CHECK(app.m_check == c_session::check_state::pending && !app.m_update_worker.busy());
+			app.set_wake([&] { ++wakes; });
+			app.m_check = c_session::check_state::running;
+			const auto file = work / "stale.new";
+			write_bytes(file, "stale");
+			CHECK(app.m_update_worker.start([&app, file](std::stop_token) {
+				return [&app, file] { app.finish_update({ update_state::ready, "v0.2.0", file, {} }); };
+			}, {}));
+			app.toggle_update();
+			CHECK(!app.status().m_update_check && !update_enabled(work));
+			app.toggle_update();
+			CHECK(app.status().m_update_check && update_enabled(work));
+			for (int i = 0; i < 1000 && !app.m_update_worker.poll(); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			CHECK(!app.m_update_worker.busy() && wakes == 1);
+			CHECK(!fs::exists(file) && app.status().m_update_message.m_text.empty());
+			CHECK(app.m_check == c_session::check_state::pending);
+			app.set_wake({});
+			app.cancel();
+			CHECK(app.m_check == c_session::check_state::pending);
+			app.cancel_for_close();
+			CHECK(app.m_check == c_session::check_state::closing);
+			app.toggle_update();
+			CHECK(app.status().m_update_check && update_enabled(work));
+			app.toggle_update();
+			CHECK(app.m_check == c_session::check_state::closing);
+			app.m_update_worker.report({});
+			CHECK(wakes == 1);
+			c_session restarted({}, work, true, "v0.2.0");
+			CHECK(restarted.m_check == c_session::check_state::idle);
+			restarted.m_check = c_session::check_state::running;
+			restarted.m_status.m_convert_state = convert_state::running;
+			restarted.cancel();
+			CHECK(restarted.status().m_convert_state == convert_state::stopping);
+			CHECK(restarted.m_check == c_session::check_state::running);
+			restarted.cancel_for_close();
+			write_bytes(file, "late");
+			restarted.finish_update({ update_state::ready, "v0.3.0", file, {} });
+			restarted.update();
+			CHECK(!fs::exists(file) && restarted.m_check == c_session::check_state::closing);
+			CHECK(!restarted.status().m_update_restart && restarted.status().m_update_message.m_text.empty());
+		}
+
+		static void deferred(const fs::path& work) {
+			c_session app({}, work, true, "v0.1.0");
+			const auto finish = [&](s_update result) {
+				app.m_check = c_session::check_state::running;
+				app.finish_update(std::move(result));
+			};
+			const auto& message = app.status().m_update_message;
+			finish({ update_state::current });
+			CHECK(message.m_level == message_level::good && !message.m_text.empty());
+			finish({ update_state::check_failed });
+			CHECK(message.m_level == message_level::warning && !message.m_text.empty());
+			finish({ update_state::download_failed });
+			CHECK(message.m_level == message_level::error && !message.m_text.empty());
+
+			const auto file = work / "not-the-program.new";
+			write_bytes(file, "sample");
+			finish({ update_state::ready, "v0.2.0", file, {} });
+			app.m_status.m_convert_state = convert_state::blocked;
+			app.update();
+			CHECK(fs::exists(file) && !app.status().m_update_restart);
+			const auto notice = message.m_text;
+			app.cancel();
+			CHECK(app.status().m_convert_state == convert_state::cancelled);
+			CHECK(fs::exists(file) && !notice.empty() && notice == message.m_text);
+			app.m_status.m_ask_replace = true;
+			app.update();
+			CHECK(fs::exists(file) && !app.status().m_update_restart);
+			app.m_status.m_ask_replace = false;
+			app.update(); // now tries the install; a file outside the staging path is refused
+			CHECK(!fs::exists(file) && !app.status().m_update_restart && message.m_level == message_level::error);
+			write_bytes(file, "sample");
+			finish({ update_state::ready, "v0.2.0", file, {} });
+			app.toggle_update();
+			app.update();
+			CHECK(!fs::exists(file) && !app.status().m_update_restart && message.m_text.empty());
+
+			app.toggle_update();
+			write_bytes(file, "sample");
+			finish({ update_state::ready, "v0.2.0", file, {} });
+			app.m_status.m_convert_state = convert_state::blocked;
+			app.cancel_for_close();
+			app.update();
+			CHECK(app.status().m_convert_state == convert_state::cancelled);
+			CHECK(!fs::exists(file) && !app.status().m_update_restart && message.m_text.empty());
+		}
+	};
+}
+
+TEST(update_reenable) {
+	fs::create_directory(work / "rt_genshin");
+	s_update_test::reenable(work);
+}
+
+TEST(update_deferred) {
+	fs::create_directory(work / "rt_genshin");
+	s_update_test::deferred(work);
 }

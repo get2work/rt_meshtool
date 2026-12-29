@@ -11,6 +11,7 @@
 
 namespace rt_meshtool {
 	inline constexpr std::string_view manifest_name = "manifest.json", model_name = "model.blk", card_name = "card.png";
+	inline constexpr std::string_view saved_preview_name = "preview.bin"; // optional, not needed by the library
 
 	struct s_manifest_file {
 		std::string m_name;

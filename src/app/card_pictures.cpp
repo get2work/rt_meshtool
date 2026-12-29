@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/card_pictures.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -14,12 +15,36 @@ static constexpr UINT largest_side = 4096;
 
 c_card_pictures::~c_card_pictures() {
 	for (const auto& [key, image] : m_images)
-		m_renderer.unload_image(image);
+		if (image)
+			m_renderer.unload_image(image);
+	if (m_large)
+		m_renderer.unload_image(m_large);
+}
+
+void c_card_pictures::retry_failed() {
+	std::erase_if(m_images, [](const auto& entry) { return !entry.second; });
+	if (!m_large) {
+		m_file.clear();
+		m_content.clear();
+	}
+}
+
+fgui::image_handle c_card_pictures::large(const std::filesystem::path& file, const std::string& content) {
+	if (file != m_file || content != m_content) {
+		if (m_large)
+			m_renderer.unload_image(m_large);
+		m_large = {};
+		m_file = file;
+		m_content = content;
+		if (!content.empty())
+			m_large = load(file, 0);
+	}
+	return m_large;
 }
 
 fgui::image_handle c_card_pictures::get(const std::filesystem::path& file, const std::string& content, float side) {
 	const auto pixels = static_cast<uint32_t>(std::lround(side * m_renderer.dpi_scale()));
-	const auto key = content + ' ' + std::to_string(pixels);
+	const auto key = rt_meshtool::to_text(file) + ' ' + content + ' ' + std::to_string(pixels);
 	const auto known = m_images.find(key);
 	if (known != m_images.end())
 		return known->second;
@@ -30,7 +55,7 @@ fgui::image_handle c_card_pictures::get(const std::filesystem::path& file, const
 
 fgui::image_handle c_card_pictures::load(const std::filesystem::path& file, uint32_t pixels) {
 	auto content = rt_meshtool::read_file(file, largest_file);
-	if (!content || content->empty() || !pixels)
+	if (!content || content->empty())
 		return {};
 	if (!m_factory && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_factory))))
 		return {};
@@ -44,8 +69,11 @@ fgui::image_handle c_card_pictures::load(const std::filesystem::path& file, uint
 	if (FAILED(m_factory->CreateStream(&stream)) ||
 		FAILED(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(content->data()), static_cast<DWORD>(content->size()))) ||
 		FAILED(m_factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
-		FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&width, &height)) || width > largest_side || height > largest_side ||
-		FAILED(m_factory->CreateBitmapScaler(&scaled)) || FAILED(scaled->Initialize(frame.Get(), pixels, pixels, WICBitmapInterpolationModeFant)) ||
+		FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&width, &height)) || !width || !height || width > largest_side || height > largest_side)
+		return {};
+	if (!pixels)
+		pixels = (std::min)(width, 1024u);
+	if (FAILED(m_factory->CreateBitmapScaler(&scaled)) || FAILED(scaled->Initialize(frame.Get(), pixels, pixels, WICBitmapInterpolationModeFant)) ||
 		FAILED(m_factory->CreateFormatConverter(&converted)) ||
 		FAILED(converted->Initialize(scaled.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0., WICBitmapPaletteTypeCustom)))
 		return {};

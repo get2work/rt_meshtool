@@ -12,6 +12,7 @@
 struct s_window_options {
 	std::string m_title = "rt_meshtool";
 	rt_meshtool::s_converter m_converter;
+	rt_meshtool::open_preview_function* m_open_saved_preview = nullptr;
 	std::filesystem::path m_start; // where to look for the scripts folder
 	std::filesystem::path m_mod;   // opened at once, can be empty
 	bool m_self_update = false;    // the real app checks for a newer release at its start, the demo leaves this off
@@ -19,7 +20,7 @@ struct s_window_options {
 
 	// for the demo, rt_meshtool.exe leaves these alone
 	float m_scale = 0.f; // instead of that of the monitor
-	fgui::s_pointf m_size{ 880.f, 680.f }; // with its frame it fits on a screen of 1366 x 768
+	fgui::s_pointf m_size{ 1160.f, 860.f }; // FlashGUI fits the frame to the work area
 	// before the page is drawn. true: it shows what was written into the two, and what the user does has no effect
 	std::function<bool(fgui::c_ui_context& ui, rt_meshtool::s_status& status, rt_meshtool::s_form& form)> m_instead;
 };

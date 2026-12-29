@@ -9,7 +9,6 @@
 #include "core/version.h"
 #include "session/texts.h"
 #include "system/files.h"
-#include "system/update.h"
 
 namespace fs = std::filesystem;
 
@@ -47,13 +46,15 @@ namespace rt_meshtool {
 			m_status.m_update_shown = true;
 			if (!updated.empty())
 				m_status.m_update_message = updated_text(updated);
-			start_update();
+			else if (m_status.m_update_check)
+				m_check = check_state::pending; // first frame, after the window has installed its wake callback
 		}
 	}
 
 	c_session::~c_session() {
+		set_wake({});
 		m_worker.cancel();
-		m_update_worker.cancel();
+		stop_update();
 		while (m_worker.busy() && !m_worker.poll())
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		while (m_update_worker.busy() && !m_update_worker.poll())
@@ -64,13 +65,16 @@ namespace rt_meshtool {
 	void c_session::update() {
 		m_worker.poll();
 		m_update_worker.poll();
+		if (m_check == check_state::pending && !m_update_worker.busy())
+			start_update();
 		if (m_status.m_convert_state == convert_state::running)
 			m_status.m_progress = m_worker.progress();
 		if (!m_next_mod.empty() && !m_worker.busy())
 			open_mod(std::exchange(m_next_mod, {}));
 		find_reason();
 		// a running conversion or an open question is not interrupted for an update
-		if (!m_update_tag.empty() && m_status.m_update_check && !m_status.m_update_restart && !m_worker.busy() && !m_status.locked() && !m_status.m_ask_replace)
+		if (m_check == check_state::idle && m_staged.m_state == update_state::ready && m_status.m_update_check && !m_status.m_update_restart &&
+			!m_worker.busy() && !m_status.locked() && !m_status.m_ask_replace)
 			apply_update();
 	}
 
@@ -84,16 +88,8 @@ namespace rt_meshtool {
 		m_status.m_remove_blocked = false;
 		m_status.m_library_message = {};
 		list();
-		if (m_self_update) {
-			m_status.m_update_check = update_enabled(m_status.m_scripts.m_path);
-			if (!m_status.m_update_check) {
-				m_update_worker.cancel();
-				if (!m_update_tag.empty()) {
-					m_update_tag.clear();
-					m_status.m_update_message = {};
-				}
-			}
-		}
+		if (m_self_update && m_status.m_scripts.m_state != folder_state::network)
+			set_check(update_enabled(m_status.m_scripts.m_path));
 	}
 
 	void c_session::choose_scripts(const fs::path& folder) {
@@ -592,8 +588,13 @@ namespace rt_meshtool {
 			drop_work_folder(std::exchange(m_work, {}));
 	}
 
+	void c_session::cancel_for_close() {
+		stop_update();
+		m_check = check_state::closing;
+		cancel();
+	}
+
 	void c_session::cancel() {
-		m_update_worker.cancel(); // closing must not wait for the network
 		if (m_status.m_convert_state == convert_state::running) {
 			m_status.m_convert_state = convert_state::stopping;
 			m_worker.cancel();
@@ -620,74 +621,100 @@ namespace rt_meshtool {
 
 	// update ----------------------------------------------------------------------------------------------------------
 
-	void c_session::start_update() {
-		if (!m_self_update || !m_status.m_update_check || !m_update_tag.empty() || m_update_worker.busy())
+	void c_session::set_check(bool enabled) {
+		if (m_check == check_state::closing || enabled == m_status.m_update_check)
 			return;
-		const auto exe = program_path();
-		if (exe.empty())
-			return;
-		m_update_worker.start([this, exe](std::stop_token cancel) -> c_worker::finish {
-			// the old exe of an update can still be running for a moment after the restart
-			for (int i = 0; i < 8 && !cancel.stop_requested(); ++i) {
-				tidy_program(exe);
-				std::error_code ignored;
-				if (!fs::exists(old_program(exe), ignored) && !fs::exists(new_program(exe), ignored))
-					break;
-				std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			}
-			auto found = fetch_update(exe, version(), cancel);
-			return [this, found = std::move(found)] {
-				if (!found)
-					return;
-				if (m_status.m_update_check) {
-					m_update_tag = found->m_tag;
-					m_status.m_update_message = updating_text(found->m_tag);
-				} else {
-					std::error_code ignored;
-					fs::remove(found->m_file, ignored); // the checkbox went off meanwhile
-				}
-			};
-		}, [] {});
+		m_status.m_update_check = enabled;
+		if (!enabled)
+			stop_update();
+		else if (m_self_update && !m_status.m_update_restart)
+			m_check = check_state::pending;
 	}
 
-	void c_session::apply_update() {
-		const auto exe = program_path();
-		const auto tag = std::exchange(m_update_tag, std::string());
-		if (!swap_program(exe)) {
-			std::error_code ignored;
-			fs::remove(new_program(exe), ignored);
-			m_status.m_update_message = {};
-			return;
+	void c_session::stop_update() {
+		m_check = check_state::idle;
+		m_update_worker.cancel();
+		if (m_staged.m_state == update_state::ready) {
+			DeleteFileW(m_staged.m_file.c_str());
+			m_staged = {};
 		}
-		auto args = relaunch_arguments(GetCommandLineW());
-		if (!args.empty())
-			args += L' ';
-		args += L"--updated " + from_utf8(tag);
-		if (relaunch(exe, args)) {
-			m_status.m_update_restart = true;
-			return;
-		}
-		// the new one did not start: put the old one back where it was
-		std::error_code ignored;
-		fs::rename(exe, new_program(exe), ignored);
-		fs::rename(old_program(exe), exe, ignored);
 		m_status.m_update_message = {};
 	}
 
-	void c_session::toggle_update() {
-		m_status.m_update_check = !m_status.m_update_check;
-		if (m_status.m_scripts.m_state == folder_state::good)
-			set_update_enabled(m_status.m_scripts.m_path, m_status.m_update_check);
-		if (m_status.m_update_check) {
-			start_update();
+	void c_session::start_update() {
+		m_check = check_state::running;
+		m_status.m_update_message = { message_level::note, "Checking for updates..." };
+		try {
+			m_update_worker.start([this](std::stop_token cancel) -> c_worker::finish {
+				const auto exe = program_path();
+				// an earlier process may still be releasing the old exe
+				for (int i = 0; i < 8 && !exe.empty() && !cancel.stop_requested(); ++i) {
+					tidy_program(exe);
+					std::error_code ignored;
+					if (!fs::exists(old_program(exe), ignored) && !fs::exists(new_program(exe), ignored))
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(250));
+				}
+				auto result = fetch_update(exe, version(), cancel);
+				return [this, result = std::move(result)]() mutable { finish_update(std::move(result)); };
+			}, [this] { finish_update({}); });
+		} catch (const std::system_error&) {
+			finish_update({}); // could not start the thread
+		}
+	}
+
+	void c_session::finish_update(s_update result) {
+		// off then on while the old job was finishing: discard that result, keep the pending check
+		if (m_check != check_state::running) {
+			if (result.m_state == update_state::ready)
+				DeleteFileW(result.m_file.c_str());
 			return;
 		}
-		m_update_worker.cancel();
-		if (!m_update_tag.empty()) {
-			std::error_code ignored;
-			fs::remove(new_program(program_path()), ignored);
-			m_update_tag.clear();
-			m_status.m_update_message = {};
+		m_check = check_state::idle;
+		switch (result.m_state) {
+		case update_state::check_failed:
+			m_status.m_update_message = { message_level::warning, "Could not check for updates." };
+			break;
+		case update_state::current:
+			m_status.m_update_message = { message_level::good, "Mesh Tool is up to date." };
+			break;
+		case update_state::download_failed:
+			m_status.m_update_message = { message_level::error, "Could not download, verify or save the update." };
+			break;
+		case update_state::ready:
+			m_status.m_update_message = updating_text(result.m_tag);
+			m_staged = std::move(result);
+			break;
 		}
+	}
+
+	void c_session::apply_update() {
+		const auto staged = std::exchange(m_staged, {});
+		install_result result = install_result::failed;
+		try {
+			auto args = relaunch_arguments(GetCommandLineW());
+			if (!args.empty())
+				args += L' ';
+			args += L"--updated " + from_utf8(staged.m_tag);
+			result = install_update(program_path(), staged, args);
+		} catch (...) {
+			// staging and verification can fail without stopping the session
+		}
+		if (result == install_result::launched) {
+			m_status.m_update_restart = true;
+			return;
+		}
+		DeleteFileW(staged.m_file.c_str());
+		m_status.m_update_message = { message_level::error, result == install_result::restore_failed
+			? "Update failed. Restore the .old file before restarting."
+			: "Could not install or start the update." };
+	}
+
+	void c_session::toggle_update() {
+		if (m_check == check_state::closing)
+			return;
+		set_check(!m_status.m_update_check);
+		if (m_status.m_scripts.m_state == folder_state::good)
+			set_update_enabled(m_status.m_scripts.m_path, m_status.m_update_check);
 	}
 }

@@ -16,6 +16,25 @@ static const s_color invisible{ 0.f, 0.f, 0.f, 0.f };
 
 void c_widgets::style(c_ui_context& ui) {
 	s_ui_style style;
+	auto palette = make_palette(ui_preset::vermilion);
+	palette.m_lifted = true;
+	palette.m_canvas = s_color::from_rgba8(16, 18, 23);
+	palette.m_sidebar = s_color::from_rgba8(22, 25, 32);
+	palette.m_surface = s_color::from_rgba8(29, 32, 40);
+	palette.m_raised = s_color::from_rgba8(45, 49, 60);
+	palette.m_accent = s_color::from_rgba8(255, 101, 97);
+	style.m_theme = make_theme(palette);
+	style.m_theme[ui_color::text_disabled] = s_color::from_rgba8(159, 164, 177);
+	auto& metrics = style.m_metrics;
+	metrics.m_text = 16.f;
+	metrics.m_text_small = 14.f;
+	metrics.m_text_title = 22.f;
+	metrics.m_row = metrics.m_item = 38.f;
+	metrics.m_control = metrics.m_combo = 34.f;
+	metrics.m_group_header = 40.f;
+	metrics.m_accent_bar_height = metrics.m_check = 20.f;
+	metrics.m_control_padding = 10.f;
+	metrics.m_scrollbar = 7.f;
 	style.m_painter = paint;
 	style.m_painter_user = this;
 	ui.set_style(style);
@@ -287,11 +306,12 @@ bool c_widgets::name_field(c_ui_key key, std::string& value, const s_ui_text_fie
 		const auto primary = m_ui->override_color(ui_color::text_primary, covered ? invisible : m_ui->color(ui_color::text_primary));
 		const auto disabled = m_ui->override_color(ui_color::text_disabled, covered ? invisible : off);
 		m_editing = false;
+		m_field = {};
 		m_ui->text_field(key, {}, value, desc);
 	}
 	m_typing_name = m_editing;
 	const auto item = inside(m_field, m_ui->metrics().m_control_padding);
-	if (covered && !m_typing_name)
+	if (covered && !m_typing_name && !m_field.empty())
 		draw_text(item, value);
 	return m_typing_name && !is_plain(value);
 }
@@ -320,15 +340,14 @@ void c_widgets::image_in(const s_rectf& bounds, image_handle image, float inset,
 }
 
 bool c_widgets::card(c_ui_key key, const std::filesystem::path& file, const std::string& content, std::string_view name, float side) {
-	const auto image = content.empty() ? image_handle() : m_cards.get(file, content, side - 2.f * m_ui->metrics().m_border);
-	const auto item = m_ui->item(key, image ? ui_role::button : ui_role::none, { side, side });
-	const bool clicked = image && m_ui->button_behavior(item).m_activated;
-	if (image)
-		m_ui->tooltip("Show it large");
+	const auto item = m_ui->item(key, ui_role::button, { side, side });
+	const bool clicked = m_ui->button_behavior(item).m_activated;
+	m_ui->tooltip("Open preview");
 	if (!item.m_visible)
 		return clicked;
 
-	plate(item.m_bounds, item.m_hovered && image ? ui_color::border_strong : ui_color::border_control, m_ui->metrics().m_border);
+	const auto image = content.empty() ? image_handle() : m_cards.get(file, content, side - 2.f * m_ui->metrics().m_border);
+	plate(item.m_bounds, item.m_hovered ? ui_color::accent : ui_color::border_control, m_ui->metrics().m_border);
 	if (image) {
 		image_in(item.m_bounds, image, m_ui->metrics().m_border, item.m_enabled);
 	} else if (!name.empty()) {
@@ -395,10 +414,20 @@ bool c_widgets::option_card(c_ui_key key, const s_option_card& card, float width
 }
 
 // few words, so a simple break at the spaces is enough
-void c_widgets::picture_plate(const s_rectf& bounds, image_handle image, bool waiting, std::string_view why) {
-	plate(bounds, ui_color::border_control, m_ui->metrics().m_border);
+void c_widgets::picture_plate(const s_rectf& bounds, image_handle image, bool waiting, std::string_view why, float zoom, s_pointf offset, bool active) {
+	plate(bounds, active ? ui_color::accent : ui_color::border_control, m_ui->metrics().m_border);
+	auto& renderer = m_ui->renderer();
+	auto clip = inside(bounds, 2.f);
+	clip.m_top += 2.f;
+	clip.m_bottom -= 2.f;
+	renderer.push_clip_rect_f(clip);
 	if (image) {
-		image_in(bounds, image, m_ui->metrics().m_border, true);
+		const float fit = static_cast<float>((std::min)(bounds.width(), bounds.height()));
+		const float side = fit * zoom;
+		const float left = (bounds.m_left + bounds.m_right - side) * .5f + offset.m_x * fit;
+		const float top = (bounds.m_top + bounds.m_bottom - side) * .5f + offset.m_y * fit;
+		image_in(s_rectf::from_extent({ left, top }, { side, side }), image, 0.f, true);
+		renderer.pop_clip_rect();
 		return;
 	}
 	s_ui_label_desc text;
@@ -424,4 +453,5 @@ void c_widgets::picture_plate(const s_rectf& bounds, image_handle image, bool wa
 		draw_text(s_rectf::from_edges(bounds.m_left + 12.f, top, bounds.m_right - 12.f, top + height), line, text);
 		top += height;
 	}
+	renderer.pop_clip_rect();
 }

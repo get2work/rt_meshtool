@@ -20,7 +20,7 @@ $Repository = (Resolve-Path -LiteralPath $Repository).ProviderPath.TrimEnd('\')
 # a list of what is allowed: game files and mods come in too many types to name them all
 $text_types = '.c', '.cmake', '.cpp', '.h', '.json', '.manifest', '.md', '.ps1', '.py', '.rc', '.txt', '.yml'
 $text_names = '.gitattributes', '.gitignore', '.gitmodules', 'LICENSE', 'pre-commit'
-$binary_files = 'assets/rt_meshtool.ico', 'assets/rt_meshtool.png', 'assets/preview_shenhe.png', 'assets/preview_beach.png'
+$binary_files = 'assets/rt_meshtool.ico', 'assets/rt_meshtool.png', 'assets/preview_shenhe.png', 'assets/preview_aether.png'
 $largest = 200KB
 $larger_files = @{ 'external/miniz/miniz_zip.c' = 210KB }
 
@@ -61,12 +61,14 @@ function Test-Text([string]$name, [string]$text) {
 	}
 }
 
-function Test-File([string]$name, [byte[]]$bytes) {
+function Test-File([string]$name, [byte[]]$bytes, [string]$blob) {
 	$leaf = $name.Substring($name.LastIndexOf('/') + 1)
 	$type = [IO.Path]::GetExtension($leaf).ToLowerInvariant()
 	$most = if ($larger_files.ContainsKey($name)) { $larger_files[$name] } else { $largest }
 	if ($bytes.Length -gt $most) { $problems.Add("${name}: larger than $($most / 1KB) KB") }
 	if ($binary_files -ccontains $name) { return }
+	# only the original beach preview from 4a74788
+	if ($History -and $name -ceq 'assets/preview_beach.png' -and $blob -ceq '88c2d1c7b5f6fd4272fbd086806d04b66f5f4193') { return }
 	if ($text_types -notcontains $type -and $text_names -cnotcontains $leaf) {
 		$problems.Add("${name}: this type of file is not on the list in tools/guard.ps1")
 		return
@@ -117,7 +119,7 @@ function Test-Changes([string]$arguments) {
 			if ($count -le 0) { throw 'git cat-file ended too early' }
 		}
 		[Array]::Resize([ref]$bytes, $bytes.Length - 1)
-		Test-File $name $bytes
+		Test-File $name $bytes $id
 	}
 	$git.StandardInput.Close()
 	$git.WaitForExit()

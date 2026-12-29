@@ -115,7 +115,8 @@ namespace rt_meshtool {
 				for (const auto& file : model.m_manifest.m_files) {
 					std::error_code error;
 					const uint64_t bytes = fs::file_size(folder / file.m_name, error);
-					model.m_damaged |= error || bytes != file.m_bytes;
+					if (file.m_name != saved_preview_name)
+						model.m_damaged |= error || bytes != file.m_bytes;
 					model.m_bytes += error ? 0 : bytes;
 				}
 				result.push_back(std::move(model));

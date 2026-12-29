@@ -82,6 +82,32 @@ static const s_json* item_named(const s_json& json, const std::string& name) {
 	return nullptr;
 }
 
+TEST(library_optional_preview) {
+	const auto models = models_folder(work);
+	const std::string preview = "preview";
+	for (const auto* name : { "missing", "truncated" }) {
+		put_model(models, "somebody", name, "ABCDE", { 0xaaaa });
+		const auto folder = models / "somebody" / name;
+		auto manifest = parse_manifest(read_file(folder / manifest_name, 1 << 20).value_or(""));
+		CHECK(manifest);
+		if (!manifest)
+			return;
+		manifest->m_files.push_back({ std::string(saved_preview_name), preview.size(), sha256(bytes_of(preview)) });
+		std::ofstream(folder / manifest_name, std::ios::binary) << manifest_text(*manifest);
+	}
+	const auto missing = models / "somebody" / "missing", truncated = models / "somebody" / "truncated";
+	std::ofstream(truncated / saved_preview_name, std::ios::binary) << "pre";
+	const auto listed = list_models(models);
+	CHECK(listed.size() == 2 && !listed[0].m_damaged && !listed[1].m_damaged);
+	CHECK(listed.size() == 2 && listed[0].m_bytes == 5 + std::string("card-missing").size() && listed[1].m_bytes == 8 + std::string("card-truncated").size());
+	const auto result = rebuild_library(request_for(work), {}, {});
+	CHECK(result.m_status == convert_status::done && result.m_problems.empty() && result.m_bytes == library_host_bytes + 10);
+	const auto json = parse_json(read_file(models / "_live" / "library.json", 1 << 20).value_or(""));
+	CHECK(json && item_named(*json, "missing") && item_named(*json, "truncated"));
+	CHECK(remove_model(models, missing) == store_result::done && !fs::exists(missing));
+	CHECK(remove_model(models, truncated) == store_result::done && !fs::exists(truncated));
+}
+
 TEST(library) {
 	CHECK(library_max_bytes == uint64_t{ 1 } << 30);
 	const auto scripts = work; // the test's folder is the scripts folder

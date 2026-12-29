@@ -11,10 +11,10 @@
 using namespace fgui;
 using namespace rt_meshtool;
 
-static constexpr float name_width = 100.f;   // the first column of all rows
-static constexpr float button_width = 84.f;
-static constexpr float stage_width = 210.f;  // "100 %  Reading the game's files"
-static constexpr float card_side = 64.f;   // of a converted model in the list
+static constexpr float name_width = 108.f;   // the first column of all rows
+static constexpr float button_width = 100.f;
+static constexpr float stage_width = 250.f;  // "100 %  Reading the game's files"
+static constexpr float card_side = 104.f;   // of a converted model in the list
 
 static ui_color color_of(message_level level) {
 	switch (level) {
@@ -31,25 +31,86 @@ static s_ui_group_desc fixed_group() {
 	return desc;
 }
 
-s_action c_page::draw(c_ui_context& ui, c_widgets& widgets, const s_status& status, s_form& form) {
+void c_page::set_previews(c_preview_pictures* previews, c_preview_pictures* saved) {
+	m_previews = previews;
+	m_saved = saved;
+	m_turn.pause();
+	m_saved_turn.pause();
+	if (!previews && m_open != dialog::none) {
+		m_wanted = m_open;
+		m_open = dialog::none;
+	}
+}
+
+bool c_page::interactive() const {
+	return m_focused && m_open == dialog::none && m_wanted == dialog::none && !m_status->locked() && !m_status->m_ask_replace;
+}
+
+s_action c_page::draw(c_ui_context& ui, c_widgets& widgets, const s_status& status, s_form& form, bool focused, bool covered) {
 	m_ui = &ui;
 	m_widgets = &widgets;
 	m_status = &status;
 	m_form = &form;
+	m_focused = focused;
+	m_covered = covered;
 	m_answer = {};
+	m_turn_after.reset();
+	m_saved_frame = false;
+	if (m_mod_serial != status.m_mod_serial || status.m_mod_state != mod_state::ready) {
+		m_turn = {};
+		m_mod_serial = status.m_mod_serial;
+		if (m_view == viewer::mod)
+			m_view = viewer::none;
+	}
 
 	s_ui_window_desc desc;
 	desc.m_title_bar = false;
 	desc.m_fill_target = true;
-	const auto padding = ui.override_metric(&s_ui_metrics::m_panel_padding, 16.f);
-	if (const auto window = ui.window("page", "rt_meshtool", desc)) {
+	const auto was = m_view;
+	const auto padding = ui.override_metric(&s_ui_metrics::m_panel_padding, enlarged() ? 12.f : 16.f);
+	// Separate scroll offsets: opening from the bottom of the library must still show Back.
+	if (const auto window = ui.window(enlarged() ? "viewer" : "page", "rt_meshtool", desc)) {
 		const auto inner = ui.override_metric(&s_ui_metrics::m_panel_padding, 12.f);
-		draw_header();
-		draw_folders();
-		draw_mod();
-		draw_models();
+		if (enlarged()) {
+			draw_viewer();
+		} else {
+			draw_header();
+			const float width = ui.renderer().target_size().m_x;
+			const bool ready = status.m_mod_state == mod_state::ready && !status.m_mod.empty();
+			m_split = ready && width >= 1040.f;
+			// Allow for the window rim, scrollbar and fractional DPI snapping.
+			m_group_room = (m_split ? (width - 56.f) * .5f : width - 40.f) - 26.f;
+			{
+				const auto columns = ui.columns(m_split ? 2 : 1);
+				draw_folders();
+				if (m_split)
+					draw_mod();
+				if (ready) {
+					auto preview = fixed_group();
+					preview.m_column = m_split ? 1 : 0;
+					if (const auto group = ui.group("preview", "Model preview", preview)) {
+						const auto id = ui.push_id(m_mod_serial);
+						draw_preview(m_turn, m_previews, form.m_options);
+					}
+				}
+				if (!m_split)
+					draw_mod();
+			}
+			draw_models();
+		}
 		draw_dialogs();
 	}
+	if (m_saved) {
+		if (!m_saved_frame)
+			m_saved->begin_frame({}, {}, 0, {});
+		m_saved->end_frame();
+	}
+	if (!m_turn_after || was == viewer::saved)
+		m_turn.pause();
+	if (!m_turn_after || was != viewer::saved)
+		m_saved_turn.pause();
+	if (was != m_view || m_answer.m_kind != action::none)
+		m_turn_after = 0.f;
 	return m_answer;
 }
 
@@ -86,7 +147,7 @@ bool c_page::button(c_ui_key key, std::string_view text, action kind, bool prima
 }
 
 void c_page::draw_header() {
-	const auto row = m_ui->row("header", { s_ui_track::flex(), s_ui_track::content(), s_ui_track::fixed(72.f) });
+	const auto row = m_ui->row("header", { s_ui_track::flex(), s_ui_track::content(), s_ui_track::fixed(90.f) });
 	{
 		const auto size = m_ui->override_metric(&s_ui_metrics::m_text, m_ui->metrics().m_text_title);
 		s_ui_label_desc title;
@@ -169,7 +230,7 @@ void c_page::draw_mod() {
 }
 
 void c_page::draw_drop_area() {
-	const auto area = m_ui->item("drop", ui_role::none, { 0.f, 72.f });
+	const auto area = m_ui->item("drop", ui_role::none, { 0.f, 112.f });
 	if (area.m_visible) {
 		s_rounded_quad_desc plate;
 		plate.m_bounds = area.m_bounds;
@@ -248,7 +309,6 @@ void c_page::draw_convert() {
 	s_ui_paint line;
 	line.m_part = ui_part::separator;
 	line.m_bounds = m_ui->item("line", ui_role::none, { 0.f, 13.f }).m_bounds;
-	m_inner_width = static_cast<float>(line.m_bounds.width());
 	line.m_bounds.m_top += 6.f;
 	line.m_bounds.m_bottom -= 6.f;
 	m_ui->paint(line);
@@ -326,28 +386,40 @@ void c_page::draw_models() {
 		draw_model(i);
 }
 
+// A release after refresh must not activate a replacement in the same folder.
+uint64_t c_page::revision(const s_model& model) {
+	const auto& manifest = model.m_manifest;
+	uint64_t id = c_ui_key(manifest.m_name).hash(model.m_damaged ? 1 : 0);
+	id = c_ui_key(manifest.m_character_id).hash(id);
+	id = c_ui_key(manifest.m_outfit_id).hash(id);
+	id = c_ui_key(manifest.m_version).hash(id);
+	id = c_ui_key(manifest.m_edition).hash(id);
+	for (const auto& [name, option] : manifest.m_variants)
+		id = c_ui_key(option).hash(c_ui_key(name).hash(id));
+	for (const auto& file : manifest.m_files)
+		id = c_ui_key(file.m_sha256).hash(c_ui_key(file.m_name).hash(c_ui_key(file.m_bytes).hash(id)));
+	return id;
+}
+
 void c_page::draw_model(int index) {
 	const auto& row_data = m_status->m_models[static_cast<size_t>(index)];
 	const auto& model = row_data.m_model;
 	const auto& manifest = model.m_manifest;
 	const auto id = m_ui->push_id(to_text(model.m_folder));
+	const auto version_id = m_ui->push_id(revision(model));
 	const auto height = m_ui->override_metric(&s_ui_metrics::m_row, card_side);
-
 	const bool again = row_data.m_update && row_data.m_has_source;
-	// the second button takes the place of the size, so that the badges still lie below each other
-	const float badge_width = again ? 56.f : 96.f, size_width = again ? 104.f : 64.f;
-	const auto row = m_ui->row("model", { s_ui_track::fixed(card_side), s_ui_track::flex(1.f, 100.f), s_ui_track::fixed(badge_width), s_ui_track::fixed(size_width), s_ui_track::fixed(button_width) });
-
-	const auto card = std::find_if(manifest.m_files.begin(), manifest.m_files.end(), [](const s_manifest_file& file) { return file.m_name == "card.png"; });
-	if (m_widgets->card("card", model.m_folder / "card.png", card == manifest.m_files.end() ? std::string() : card->m_sha256, manifest.m_character, card_side))
-		show_card(model);
-
+	const bool narrow = m_ui->renderer().target_size().m_x < 800.f;
+	const auto row = m_ui->row("model", { s_ui_track::fixed(card_side), s_ui_track::flex(), s_ui_track::fixed(84.f),
+		s_ui_track::fixed(again ? 136.f : 86.f), s_ui_track::fixed(button_width) });
+	const auto card = std::find_if(manifest.m_files.begin(), manifest.m_files.end(), [](const s_manifest_file& file) { return file.m_name == card_name; });
+	const bool clicked = m_widgets->card("card", model.m_folder / "card.png", card == manifest.m_files.end() ? std::string() : card->m_sha256, manifest.m_character, card_side);
+	const auto made_for = edition_name(manifest.m_edition) + " " + manifest.m_version;
 	const auto text = m_ui->item("text", ui_role::none, { 0.f, card_side });
 	if (text.m_visible) {
-		const float middle = (text.m_bounds.m_top + text.m_bounds.m_bottom) * 0.5f;
-		auto upper = text.m_bounds, lower = text.m_bounds;
-		upper.m_bottom = middle + 1.f;
-		lower.m_top = middle + 1.f;
+		auto upper = text.m_bounds, lower = text.m_bounds, detail = text.m_bounds;
+		upper.m_bottom = lower.m_top = upper.m_top + 37.f;
+		lower.m_bottom = detail.m_top = upper.m_top + 65.f;
 		s_ui_label_desc name, more;
 		name.m_semibold = true;
 		more.m_small = true;
@@ -361,19 +433,15 @@ void c_page::draw_model(int index) {
 			line = "Drop the mod again to update it.";
 		m_widgets->draw_text(upper, manifest.m_name, name, text.m_hovered);
 		m_widgets->draw_text(lower, line, more, text.m_hovered);
+		if (text.m_enabled && (model.m_damaged || row_data.m_update))
+			more.m_color = model.m_damaged ? ui_color::status_error : ui_color::status_warning;
+		const auto detail_text = model.m_damaged ? "Damaged" : row_data.m_update ? "Update available" : made_for;
+		m_widgets->draw_text(detail, detail_text, more, text.m_hovered);
+		if (narrow || model.m_damaged || row_data.m_update)
+			m_ui->tooltip(manifest.m_name + " / " + line + " / " + made_for);
 	}
-
-	const auto made_for = edition_name(manifest.m_edition) + " " + manifest.m_version;
-	if (model.m_damaged) {
-		m_ui->badge("Damaged", ui_color::status_error);
-	} else if (row_data.m_update) {
-		m_ui->badge("Update", ui_color::status_warning);
-		m_ui->tooltip("Made for " + made_for + ". A newer version of Genshin is installed.");
-	} else {
-		s_ui_label_desc desc;
-		desc.m_color = ui_color::text_secondary;
-		m_ui->label(made_for, desc);
-	}
+	if ((button("view", "View", action::none) || clicked) && interactive() && !m_covered)
+		show_card(model);
 	if (again) {
 		if (button("convert again", "Convert again", action::none))
 			answer(action::convert_again, index);
@@ -384,5 +452,5 @@ void c_page::draw_model(int index) {
 		m_ui->label(size_text(model.m_bytes), size);
 	}
 	if (button("remove", "Remove", action::none))
-		ask_remove(model.m_folder);
+		ask_remove(model);
 }

@@ -27,10 +27,18 @@ public:
 	*/
 	fgui::image_handle get(const std::filesystem::path& file, const std::string& content, float side);
 
+	// one full view, independent of the thumbnail budget and of the zoom level
+	fgui::image_handle large(const std::filesystem::path& file, const std::string& content);
+
+	void retry_failed(); // on refocus, a missing file may have been restored
+
 private:
 	fgui::image_handle load(const std::filesystem::path& file, uint32_t pixels);
 
 	fgui::c_renderer& m_renderer;
 	Microsoft::WRL::ComPtr<IWICImagingFactory> m_factory;
 	std::unordered_map<std::string, fgui::image_handle> m_images;
+	std::filesystem::path m_file;
+	std::string m_content;
+	fgui::image_handle m_large{};
 };

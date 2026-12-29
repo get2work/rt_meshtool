@@ -232,7 +232,7 @@ TEST(convert_damaged_mods) {
 			failed += result.m_status == convert_status::failed;
 			if (result.m_status == convert_status::done) {
 				check_model(request.m_output);
-				for (const auto* const name : { "manifest.json", "model.blk", "card.png" })
+				for (const auto* const name : { "manifest.json", "model.blk", "card.png", "preview.bin" })
 					fs::remove(request.m_output / name);
 			}
 			CHECK(fs::is_empty(request.m_output));

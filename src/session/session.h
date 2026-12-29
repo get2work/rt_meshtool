@@ -11,6 +11,7 @@
 #include "session/converter.h"
 #include "session/status.h"
 #include "session/worker.h"
+#include "system/update.h"
 
 namespace rt_meshtool {
 	/*
@@ -27,7 +28,10 @@ namespace rt_meshtool {
 		c_session(s_converter converter, const std::filesystem::path& start, bool self_update = false, std::string_view updated = {});
 		~c_session();
 
-		void set_wake(std::function<void()> wake) { m_worker.set_wake(std::move(wake)); }
+		void set_wake(std::function<void()> wake) {
+			m_worker.set_wake(wake);
+			m_update_worker.set_wake(std::move(wake));
+		}
 		void update(); // once per frame
 
 		const s_status& status() const { return m_status; }
@@ -49,6 +53,7 @@ namespace rt_meshtool {
 		void answer_replace(bool replace);
 		void save_again();
 		void cancel(); // the conversion, or the reading of a mod
+		void cancel_for_close(); // also discard updates and prevent restart while closing
 
 		void remove(int index);
 		void remove_again();
@@ -74,7 +79,11 @@ namespace rt_meshtool {
 		void drop_blocked();
 		void find_reason();
 		void read_waiting_mod();
+		friend struct s_update_test;
+		void set_check(bool enabled);
+		void stop_update();
 		void start_update();
+		void finish_update(s_update result);
 		void apply_update(); // the verified new exe is in place, this one goes
 
 		const s_game* game() const;
@@ -85,7 +94,9 @@ namespace rt_meshtool {
 		const bool m_self_update;
 		s_status m_status;
 		s_form m_form;
-		std::string m_update_tag; // of the verified new exe, empty: none
+		enum class check_state { idle, pending, running, closing };
+		check_state m_check = check_state::idle;
+		s_update m_staged;
 
 		std::optional<s_game> m_added_game;        // by hand
 		uint32_t m_mod_serial = 0;                 // of the mod that was opened last

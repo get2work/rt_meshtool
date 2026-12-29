@@ -88,7 +88,7 @@ static void act(s_app& app, const s_action& wanted) {
 	case action::toggle_update: session.toggle_update(); break;
 	case action::convert_again: session.convert_again(wanted.m_index); break;
 	case action::stop_and_close:
-		session.cancel();
+		session.cancel_for_close();
 		app.m_closing = true;
 		break;
 	case action::stay: break;
@@ -101,7 +101,8 @@ static bool run(s_app& app) {
 	c_widgets widgets(*fgui::render);
 	widgets.style(ui);
 	c_preview_pictures previews(*fgui::render, app.m_options.m_converter.m_open_preview, [] { fgui::render->wake(); });
-	app.m_page.set_previews(&previews);
+	c_preview_pictures saved(*fgui::render, app.m_options.m_open_saved_preview, [] { fgui::render->wake(); });
+	app.m_page.set_previews(&previews, &saved);
 	const struct s_unset {
 		c_page& m_page;
 		~s_unset() { m_page.set_previews(nullptr); }
@@ -134,13 +135,15 @@ static bool run(s_app& app) {
 		ui.begin_frame(*fgui::render, seconds);
 		widgets.begin_frame(ui);
 		const auto& window = fgui::window->state();
-		if (window.m_focus_changed && window.m_focused)
+		if (window.m_focus_changed && window.m_focused) {
 			session.refresh();
+			widgets.retry_failed_cards();
+		}
 		if (window.m_close_requested) {
 			if (session.status().locked()) {
 				app.m_page.ask_close();
 			} else {
-				session.cancel(); // reading a mod can take some seconds
+				session.cancel_for_close();
 				app.m_closing = true;
 			}
 		}
@@ -149,7 +152,8 @@ static bool run(s_app& app) {
 			const auto* const game = status.m_game >= 0 && status.m_game < static_cast<int>(status.m_games.size()) ? &status.m_games[static_cast<size_t>(status.m_game)] : nullptr;
 			const bool ready = status.m_mod_state == mod_state::ready && game;
 			previews.begin_frame(ready ? status.m_mod_folder : std::filesystem::path(), game ? game->m_folder : std::filesystem::path(), status.m_mod_serial, status.m_mod_keep);
-			const auto answer = app.m_page.draw(ui, widgets, status, form);
+			const bool focused = window.m_visible && window.m_focused && window.m_mode != fgui::window_mode::minimized;
+			const auto answer = app.m_page.draw(ui, widgets, status, form, focused, window.m_covered);
 			previews.end_frame();
 			return answer;
 		};
@@ -203,7 +207,7 @@ static bool open(s_app& app) {
 	fgui::s_window_desc desc;
 	desc.m_title = options.m_title;
 	desc.m_size = options.m_size;
-	desc.m_min_size = { 560.f, 440.f };
+	desc.m_min_size = { 680.f, 500.f };
 	desc.m_center = true;
 	desc.m_icon_resource = resource_icon;
 	desc.m_dpi = fgui::window_dpi::per_monitor;

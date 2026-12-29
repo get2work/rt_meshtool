@@ -12,14 +12,14 @@
 using namespace fgui;
 using namespace rt_meshtool;
 
-static constexpr float question_width = 380.f;
+static constexpr float question_width = 456.f;
 
 void c_page::draw_dialogs() {
 	const auto& status = *m_status;
 	if (status.m_ask_replace && m_open != dialog::replace)
 		m_wanted = dialog::replace;
 
-	static constexpr const char* keys[] = { "", "about", "replace", "remove", "close", "card" };
+	static constexpr const char* keys[] = { "", "about", "replace", "remove", "close" };
 	if (m_wanted != dialog::none && m_open == dialog::none) {
 		m_open = std::exchange(m_wanted, dialog::none);
 		m_ui->open_popup(keys[static_cast<size_t>(m_open)]);
@@ -29,7 +29,7 @@ void c_page::draw_dialogs() {
 
 	s_ui_popup_desc desc;
 	desc.m_modal = true;
-	const float wide = m_open == dialog::about ? 600.f : m_open == dialog::card ? std::clamp(m_ui->renderer().target_size().m_y - 128.f, 192.f, 432.f) : question_width;
+	const float wide = m_open == dialog::about ? 680.f : question_width;
 	desc.m_width = (std::min)(wide, m_ui->renderer().target_size().m_x - 32.f);
 	const auto padding = m_ui->override_metric(&s_ui_metrics::m_panel_padding, 16.f);
 	const auto popup = m_ui->popup(keys[static_cast<size_t>(m_open)], desc);
@@ -45,9 +45,6 @@ void c_page::draw_dialogs() {
 	case dialog::about:
 		draw_about();
 		break;
-	case dialog::card:
-		draw_card();
-		break;
 	case dialog::replace:
 		if (!status.m_ask_replace)
 			m_ui->close_popup();
@@ -57,7 +54,7 @@ void c_page::draw_dialogs() {
 		// the list can have changed meanwhile
 		const auto& models = status.m_models;
 		const auto model = std::find_if(models.begin(), models.end(), [this](const s_model_row& row) { return row.m_model.m_folder == m_removing; });
-		if (model == models.end()) {
+		if (model == models.end() || revision(model->m_model) != m_removing_revision) {
 			m_ui->close_popup();
 			break;
 		}

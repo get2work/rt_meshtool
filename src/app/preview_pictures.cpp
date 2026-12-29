@@ -3,14 +3,14 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_set>
+#include <utility>
 
 using namespace rt_meshtool;
 
 static constexpr size_t most_images = 48; // of one mod. images and fonts share 254 places
 
 c_preview_pictures::c_preview_pictures(fgui::c_renderer& renderer, open_preview_function* open, std::function<void()> wake)
-	: m_renderer(renderer), m_open(open), m_wake(std::move(wake)) {
+		: m_renderer(renderer), m_open(open), m_wake(std::move(wake)) {
 	if (m_open)
 		m_thread = std::jthread([this](std::stop_token stop) { work(stop); });
 }
@@ -32,25 +32,53 @@ void c_preview_pictures::forget_all() {
 		if (entry.m_image)
 			m_renderer.unload_image(entry.m_image);
 	m_entries.clear();
-	m_sent.clear();
+	forget_large();
 }
 
-void c_preview_pictures::begin_frame(const std::filesystem::path& mod, const std::filesystem::path& game, uint32_t serial, std::shared_ptr<void> keep) {
+void c_preview_pictures::forget_large() {
+	if (m_large.m_image)
+		m_renderer.unload_image(m_large.m_image);
+	m_large = {};
+	m_pixels = {};
+	m_last.reset();
+	m_retry.reset();
+}
+
+void c_preview_pictures::begin_frame(const std::filesystem::path& mod, const std::filesystem::path& game, uint32_t serial, std::shared_ptr<void> keep,
+		const c_preview_pictures* linked) {
 	++m_frame;
 	m_asked.clear();
+	m_turn.reset();
 	if (!m_open)
 		return;
-	if (serial != m_serial || mod != m_mod) {
+	const auto open = linked && linked->available() ? linked->m_open : m_open;
+	if (serial != m_serial || mod != m_mod || game != m_game || open != m_wanted.m_open) {
 		m_serial = serial;
 		m_mod = mod;
+		m_game = game;
 		forget_all();
 		const std::lock_guard guard(m_lock);
-		m_wanted = { mod, game, serial, mod.empty() ? nullptr : std::move(keep), {} };
+		m_wanted = { mod, game, m_wanted.m_revision + 1, open, mod.empty() ? nullptr : std::move(keep), {}, {} };
 		m_done.clear();
+		m_ready.reset();
 		m_stop_drawing.request_stop();
 		m_changed.notify_all();
 	}
 	take_done();
+}
+
+static bool has_pixels(const s_preview& preview) {
+	return preview.m_width && preview.m_height && preview.m_rgba.size() == size_t{ preview.m_width } * preview.m_height * 4;
+}
+
+c_preview_pictures::s_shown c_preview_pictures::upload(const s_preview& preview) {
+	s_shown shown;
+	if (has_pixels(preview))
+		shown.m_image = m_renderer.load_image(preview.m_rgba.data(), preview.m_width, preview.m_height);
+	shown.m_failed = !shown.m_image;
+	if (shown.m_failed)
+		shown.m_text = preview.m_problems.empty() || preview.m_problems[0].m_text.empty() ? "There is no picture of this." : preview.m_problems[0].m_text;
+	return shown;
 }
 
 void c_preview_pictures::take_done() {
@@ -60,20 +88,12 @@ void c_preview_pictures::take_done() {
 		done.swap(m_done);
 	}
 	for (auto& each : done) {
-		if (each.m_serial != m_serial)
-			continue;
-		auto& entry = m_entries[each.m_key];
-		entry.m_frame = m_frame;
-		const auto& preview = each.m_preview;
-		if (preview.m_width && preview.m_rgba.size() == size_t{ preview.m_width } * preview.m_height * 4)
-			entry.m_image = m_renderer.load_image(preview.m_rgba.data(), preview.m_width, preview.m_height);
-		entry.m_failed = !entry.m_image;
-		if (entry.m_failed)
-			entry.m_text = preview.m_problems.empty() || preview.m_problems[0].m_text.empty() ? "There is no picture of this." : preview.m_problems[0].m_text;
+		auto& entry = m_entries[each.m_job.m_key];
+		auto shown = upload(each.m_preview);
+		entry = { shown.m_image, shown.m_failed, std::move(shown.m_text), m_frame };
 	}
 
 	// the oldest that were not shown in the last frame go first
-	bool evicted = false;
 	while (std::count_if(m_entries.begin(), m_entries.end(), [](const auto& entry) { return entry.second.m_image != fgui::image_handle{}; }) > static_cast<ptrdiff_t>(most_images)) {
 		auto oldest = m_entries.end();
 		for (auto entry = m_entries.begin(); entry != m_entries.end(); ++entry)
@@ -83,117 +103,197 @@ void c_preview_pictures::take_done() {
 			break;
 		m_renderer.unload_image(oldest->second.m_image);
 		m_entries.erase(oldest);
-		evicted = true;
-	}
-	if (evicted) {
-		const std::lock_guard guard(m_lock);
-		++m_forget; // its key is gone here, the worker must not keep it as finished
 	}
 }
 
-c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& options, float side) {
-	return get(options, side, 0.f, 0.f);
+c_preview_pictures::s_job c_preview_pictures::job_for(const std::vector<int>& options, float side) const {
+	s_job job;
+	job.m_pixels = static_cast<uint32_t>(std::clamp(std::lround(side * m_renderer.dpi_scale()), 16l, 1024l));
+	job.m_options.reserve(options.size());
+	for (const int option : options)
+		job.m_options.push_back(static_cast<uint32_t>((std::max)(option, 0)));
+	return job;
 }
 
-c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& options, float side, float yaw, float pitch) {
-	if (!m_open || m_mod.empty())
+c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& options, float side, bool request) {
+	if (!available())
 		return {};
-	const auto pixels = static_cast<uint32_t>(std::clamp(std::lround(side * m_renderer.dpi_scale()), 16l, 1024l));
-	const int yaw_step = static_cast<int>(std::lround(yaw / 3.f)), pitch_step = static_cast<int>(std::lround(pitch / 3.f));
-	std::string key;
-	std::vector<uint32_t> chosen;
-	for (const int option : options) {
-		key += std::to_string(option) + ',';
-		chosen.push_back(static_cast<uint32_t>((std::max)(option, 0)));
-	}
-	key += '@' + std::to_string(pixels);
-	if (yaw_step || pitch_step)
-		key += ';' + std::to_string(yaw_step) + ',' + std::to_string(pitch_step);
-
-	if (const auto known = m_entries.find(key); known != m_entries.end()) {
+	auto card = job_for(options, side);
+	for (const int option : options)
+		card.m_key += std::to_string(option) + ',';
+	card.m_key += '@' + std::to_string(card.m_pixels);
+	if (const auto known = m_entries.find(card.m_key); known != m_entries.end()) {
 		known->second.m_frame = m_frame;
 		return { known->second.m_image, known->second.m_failed, known->second.m_text };
 	}
-	if (std::none_of(m_asked.begin(), m_asked.end(), [&](const s_job& job) { return job.m_key == key; }))
-		m_asked.push_back({ key, std::move(chosen), pixels, yaw_step * 3.f, pitch_step * 3.f });
+	if (request && std::none_of(m_asked.begin(), m_asked.end(), [&](const s_job& job) { return job.m_key == card.m_key; }))
+		m_asked.push_back(std::move(card));
 	return {};
+}
+
+c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& options, float side, float yaw, float pitch, bool request,
+	std::chrono::steady_clock::time_point now) {
+	if (!available())
+		return {};
+	auto turn = job_for(options, side);
+	turn.m_yaw = yaw;
+	turn.m_pitch = pitch;
+	if ((m_last && m_last->m_options != turn.m_options) || (m_retry && m_retry->m_job.m_options != turn.m_options))
+		forget_large();
+	if (m_retry && m_retry->m_job != turn) {
+		m_retry.reset();
+		if (!m_large.m_image)
+			m_large = {};
+	}
+	m_large.m_retry_after = -1.f;
+	if (!request)
+		return m_large;
+	m_turn = std::move(turn);
+	std::optional<s_done> ready;
+	{
+		const std::lock_guard guard(m_lock);
+		ready.swap(m_ready);
+	}
+	if (m_retry) {
+		if (!has_pixels(m_retry->m_preview))
+			return m_large; // a source error, not a refused upload
+		if (now < m_retry_at) {
+			m_large.m_retry_after = std::chrono::duration<float>(m_retry_at - now).count();
+			return m_large;
+		}
+	}
+	// An older angle is useful unless we have already returned to the one on screen.
+	auto& completed = m_retry ? m_retry : ready;
+	if (!completed || !completed->m_job.same_view(*m_turn) || m_turn == m_last)
+		return m_large;
+	auto& preview = completed->m_preview;
+	const bool unchanged = m_large.m_image && preview.m_width == m_pixels.m_width && preview.m_height == m_pixels.m_height && preview.m_rgba == m_pixels.m_rgba;
+	if (!unchanged) {
+		auto shown = upload(preview);
+		if (!shown.m_image) {
+			// A refused upload of an older angle is not a broken source. The latest is already requested.
+			if (has_pixels(preview) && completed->m_job != *m_turn)
+				return m_large;
+			if (!has_pixels(preview) && completed->m_job == *m_turn && m_large.m_image)
+				forget_large();
+			if (!m_large.m_image)
+				m_large = std::move(shown);
+			if (completed->m_job == *m_turn) {
+				// Queued unloads may free a slot next frame. Then back off without redrawing.
+				if (has_pixels(preview)) {
+					const auto delay = std::chrono::milliseconds(m_retry ? 250 : 0);
+					m_retry_at = now + delay;
+					m_large.m_retry_after = std::chrono::duration<float>(delay).count();
+				}
+				if (!m_retry)
+					m_retry = std::move(ready);
+			}
+			return m_large;
+		}
+		if (m_large.m_image)
+			m_renderer.unload_image(m_large.m_image);
+		m_large = std::move(shown);
+		m_pixels = std::move(preview);
+	}
+	m_last = std::move(completed->m_job);
+	m_retry.reset();
+	return m_large;
 }
 
 void c_preview_pictures::end_frame() {
 	if (!m_open)
 		return;
-	const auto same = [](const s_job& a, const s_job& b) { return a.m_key == b.m_key; };
-	if (std::equal(m_asked.begin(), m_asked.end(), m_sent.begin(), m_sent.end(), same))
-		return;
-	m_sent = m_asked;
 	const std::lock_guard guard(m_lock);
-	m_wanted.m_jobs = m_asked;
-	if (!m_drawing.empty() && std::none_of(m_asked.begin(), m_asked.end(), [&](const s_job& job) { return job.m_key == m_drawing; }))
-		m_stop_drawing.request_stop(); // a choice was changed meanwhile
-	m_changed.notify_all();
+	const auto asked = [&](const s_job& job) {
+		return std::any_of(m_asked.begin(), m_asked.end(), [&](const s_job& card) { return card.m_key == job.m_key; });
+	};
+	if (m_drawing && (m_drawing->m_key.empty() ? !m_turn || !m_drawing->same_view(*m_turn) : !asked(*m_drawing)))
+		m_stop_drawing.request_stop();
+
+	// The worker can have finished another picture since get().
+	const auto active = [&](const s_job& job) { return m_drawing == job && !m_stop_drawing.stop_requested(); };
+	if (m_ready && (!m_turn || !m_ready->m_job.same_view(*m_turn)))
+		m_ready.reset();
+	m_wanted.m_latest.reset();
+	if (m_turn && !m_retry && m_turn != m_last && !active(*m_turn) && (!m_ready || m_ready->m_job != *m_turn))
+		m_wanted.m_latest = std::move(m_turn);
+
+	m_wanted.m_cards.clear();
+	for (auto card = m_asked.rbegin(); card != m_asked.rend(); ++card)
+		if (!active(*card) && std::none_of(m_done.begin(), m_done.end(), [&](const s_done& done) { return done.m_job.m_key == card->m_key; }))
+			m_wanted.m_cards.push_back(std::move(*card));
+	if (m_wanted.m_latest || !m_wanted.m_cards.empty())
+		m_changed.notify_one();
 }
 
 void c_preview_pictures::work(std::stop_token stop) {
 	std::unique_ptr<c_preview_source> source;
-	uint32_t source_serial = 0;
-	std::unordered_set<std::string> finished;
-	uint32_t finished_serial = 0;
-	uint32_t seen_forget = 0;
+	uint64_t revision = 0;
+	bool prefer_card = false;
 	for (;;) {
-		s_job job;
 		std::filesystem::path mod, game;
-		uint32_t serial = 0;
 		std::shared_ptr<void> keep;
 		std::stop_token cancel;
+		open_preview_function* open = nullptr;
 		{
 			std::unique_lock lock(m_lock);
-			const auto next = [&] {
-				if (m_wanted.m_serial != finished_serial) {
-					finished.clear();
-					finished_serial = m_wanted.m_serial;
-				}
-				if (m_forget != seen_forget) {
-					finished.clear();
-					seen_forget = m_forget;
-				}
-				return std::find_if(m_wanted.m_jobs.begin(), m_wanted.m_jobs.end(), [&](const s_job& each) { return !finished.contains(each.m_key); });
-			};
-			// with work left the wait returns true also after a stop
-			if (!m_changed.wait(lock, stop, [&] { return next() != m_wanted.m_jobs.end(); }) || stop.stop_requested())
+			auto& cards = m_wanted.m_cards;
+			auto& latest = m_wanted.m_latest;
+			m_changed.wait(lock, stop, [&] { return revision != m_wanted.m_revision || latest || !cards.empty(); });
+			if (stop.stop_requested())
 				return;
-			job = *next();
-			mod = m_wanted.m_mod;
-			game = m_wanted.m_game;
-			serial = m_wanted.m_serial;
+			if (revision != m_wanted.m_revision) {
+				revision = m_wanted.m_revision;
+				prefer_card = false;
+				lock.unlock();
+				source.reset();
+				continue;
+			}
+			if (latest && (!prefer_card || cards.empty())) {
+				m_drawing = std::move(latest);
+				latest.reset();
+				prefer_card = true;
+			} else {
+				m_drawing = std::move(cards.back());
+				cards.pop_back();
+				prefer_card = false;
+			}
+			if (!source) {
+				mod = m_wanted.m_mod;
+				game = m_wanted.m_game;
+				open = m_wanted.m_open;
+			}
 			keep = m_wanted.m_keep;
-			m_drawing = job.m_key;
 			m_stop_drawing = {};
 			cancel = m_stop_drawing.get_token();
 		}
 
 		s_preview result;
 		try {
-			if (!source || serial != source_serial) {
-				source.reset(); // what it read of the mod before can be much
-				source = m_open(mod, game);
-				source_serial = serial;
-			}
+			if (!source)
+				source = open(mod, game);
+			const auto& job = *m_drawing;
 			result = source->draw(job.m_options, job.m_pixels, job.m_yaw, job.m_pitch, cancel);
+			// A detailed view can exceed a source's drawing budget even though the moving picture worked.
+			if (job.m_key.empty() && job.m_pixels > 320 && !cancel.stop_requested() && !has_pixels(result))
+				result = source->draw(job.m_options, 320, job.m_yaw, job.m_pitch, cancel);
 		} catch (const std::exception&) {
 			result = {};
 			result.m_problems.push_back({ problem_kind::internal, {}, 0, "the preview stopped with an exception", true, "There is no picture of this." });
 		}
 
-		const bool dropped = cancel.stop_requested() || stop.stop_requested();
 		{
 			const std::lock_guard guard(m_lock);
-			m_drawing.clear();
-			if (!dropped && serial == m_wanted.m_serial) {
-				finished.insert(job.m_key);
-				m_done.push_back({ serial, std::move(job.m_key), std::move(result) });
-			}
+			auto job = std::move(*m_drawing);
+			m_drawing.reset();
+			if (cancel.stop_requested() || stop.stop_requested() || revision != m_wanted.m_revision)
+				continue;
+			if (job.m_key.empty())
+				m_ready = s_done{ std::move(job), std::move(result) };
+			else
+				m_done.push_back({ std::move(job), std::move(result) });
 		}
-		if (!dropped && m_wake)
+		if (m_wake)
 			m_wake();
 	}
 }
