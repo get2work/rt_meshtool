@@ -176,6 +176,169 @@ TEST(mesh_with_game_triangles) {
 	CHECK(!fits([](s_mod_mesh& other) { other.m_blends[2].m_bones[1] = 3; })); // the skeleton has three
 }
 
+static s_mesh three_ranges() {
+	auto original = made_original();
+	original.m_sub_meshes.push_back({ 12, 3 });
+	original.m_indices.insert(original.m_indices.end(), { 0, 0, 1, 0, 3, 0 });
+	return original;
+}
+
+static s_mod_mesh implicit_mesh(uint32_t count) {
+	s_mod_mesh mesh;
+	mesh.m_name = "Body";
+	mesh.m_keep_unmatched = true;
+	const auto drawn = made_drawn(count);
+	mesh.m_positions = drawn.m_positions;
+	mesh.m_blends = drawn.m_blends;
+	mesh.m_colors = drawn.m_colors;
+	mesh.m_uv_sets = drawn.m_uv_sets;
+	mesh.m_uvs = drawn.m_uvs;
+	return mesh;
+}
+
+TEST(mesh_implicit_ranges) {
+	const auto original = three_ranges();
+	auto mesh = implicit_mesh(6);
+	const texture_files textures{ L"body.dds" };
+	mesh.m_parts = { { "Hidden", 0, {}, {}, {}, true }, { "BodyA", 6, { 5, 2, 4 }, textures, {}, true }, { "BodyB", 6, { 4, 2, 3 }, textures, {}, true } };
+
+	for (int pass = 0; pass < 2; ++pass) {
+		CHECK(take_game_triangles(original, mesh));
+		CHECK(mesh.m_parts.size() == 4);
+		if (mesh.m_parts.size() != 4)
+			return;
+		CHECK(mesh.m_parts[0].m_first_index == 0 && mesh.m_parts[0].m_indices.empty());
+		CHECK(mesh.m_parts[1].m_first_index == 3 && mesh.m_parts[1].m_indices == std::vector<uint32_t>({ 2, 1, 3 }));
+		CHECK(mesh.m_parts[2].m_name == "BodyA" && mesh.m_parts[3].m_name == "BodyB");
+
+		s_problem problem;
+		const auto drawn = drawn_mesh(mesh, first_indices(original), problem);
+		CHECK(drawn && drawn->m_sub_meshes.size() == 3);
+		if (!drawn || drawn->m_sub_meshes.size() != 3)
+			return;
+		// dropping vertex zero shifts both the copied and replacement indices
+		CHECK(drawn->m_positions.size() == 5 && drawn->m_positions[0].m_position == mesh.m_positions[1].m_position);
+		CHECK(drawn->m_sub_meshes[0].m_name == "Hidden" && drawn->m_sub_meshes[0].m_indices.empty());
+		CHECK(drawn->m_sub_meshes[1].m_indices == std::vector<uint32_t>({ 1, 0, 2 }) && drawn->m_sub_meshes[1].m_textures == texture_files{});
+		CHECK(drawn->m_sub_meshes[2].m_indices == std::vector<uint32_t>({ 4, 1, 3, 3, 1, 2 }) && drawn->m_sub_meshes[2].m_textures == textures);
+	}
+}
+
+TEST(mesh_implicit_refused) {
+	const auto original = three_ranges();
+	auto mesh = implicit_mesh(3);
+	mesh.m_parts = { { "BodyA", 6, { 2, 0, 1 }, { L"body.dds" }, {}, true } };
+	mesh.m_blends[1].m_weights = {};
+	// vertex 3 is only needed if the second range is copied
+	auto hidden = mesh;
+	hidden.m_parts.insert(hidden.m_parts.begin(), s_mod_part{ "Hidden", 3, {}, {}, {}, true });
+	CHECK(take_game_triangles(original, hidden));
+
+	const auto before = mesh.m_parts.front();
+	CHECK(!take_game_triangles(original, mesh));
+	CHECK(mesh.m_keep_unmatched && mesh.m_parts.size() == 1);
+	if (mesh.m_parts.size() == 1) {
+		const auto& part = mesh.m_parts.front();
+		CHECK(part.m_name == before.m_name && part.m_first_index == before.m_first_index && part.m_indices == before.m_indices);
+		CHECK(part.m_textures == before.m_textures && part.m_condition == before.m_condition && part.m_drawn == before.m_drawn);
+	}
+	CHECK(mesh.m_blends.size() == 3 && mesh.m_blends[1].m_weights == (std::array<float, 4>{}));
+}
+
+static s_mesh skirt_ranges() {
+	auto original = three_ranges();
+	original.m_sub_meshes[1].m_index_count = 9;
+	original.m_sub_meshes[2].m_first_byte = 24;
+	original.m_indices.insert(original.m_indices.end(), { 1, 0, 0, 0, 2, 0, 1, 0, 2, 0, 3, 0 });
+	return original;
+}
+
+TEST(mesh_slice_order) {
+	const auto original = skirt_ranges();
+	auto mesh = implicit_mesh(5);
+	// the last triangle of [3, 12) first, then the first one, skipping the middle
+	mesh.m_parts = { { "Skirt", 3, {}, {}, {}, true, { { 9, 3 }, { 3, 3 } } }, { "Body", 12, { 4, 3, 0 }, { L"body.dds" }, {}, true } };
+	for (int pass = 0; pass < 2; ++pass) {
+		CHECK(take_game_triangles(original, mesh));
+		CHECK(mesh.m_parts.size() == 3);
+		if (mesh.m_parts.size() != 3)
+			return;
+		const auto& skirt = mesh.m_parts[1];
+		CHECK(skirt.m_drawn && skirt.m_first_index == 3 && skirt.m_name == "Skirt" && skirt.m_textures == texture_files{});
+		CHECK(skirt.m_game_slices.empty() && skirt.m_indices == std::vector<uint32_t>({ 1, 0, 2, 2, 1, 3 }));
+		s_problem problem;
+		const auto drawn = drawn_mesh(mesh, first_indices(original), problem);
+		CHECK(drawn && drawn->m_sub_meshes.size() == 3);
+		if (!drawn || drawn->m_sub_meshes.size() != 3)
+			return;
+		CHECK(drawn->m_sub_meshes[0].m_indices == std::vector<uint32_t>({ 0, 1, 2 }));
+		CHECK(drawn->m_sub_meshes[1].m_indices == skirt.m_indices);
+		CHECK(drawn->m_sub_meshes[2].m_indices == std::vector<uint32_t>({ 4, 3, 0 }));
+	}
+}
+
+TEST(mesh_slice_refusals) {
+	const auto original = skirt_ranges();
+	const auto reject = [&](uint32_t first, uint32_t count) {
+		auto mesh = implicit_mesh(4);
+		mesh.m_parts = { { "Skirt", 3, {}, {}, "$skirt == 0", true, { { 3, 3 }, { first, count } } } };
+		mesh.m_positions[3].m_normal = {};
+		mesh.m_blends[3].m_weights = {};
+		const auto before = mesh.m_parts.front();
+		CHECK(!take_game_triangles(original, mesh));
+		CHECK(mesh.m_keep_unmatched && mesh.m_parts.size() == 1);
+		if (mesh.m_parts.size() == 1) {
+			const auto& part = mesh.m_parts.front();
+			CHECK(part.m_name == before.m_name && part.m_first_index == before.m_first_index && part.m_condition == before.m_condition);
+			CHECK(part.m_drawn && part.m_indices.empty() && part.m_game_slices == before.m_game_slices && part.m_textures == before.m_textures);
+		}
+		CHECK(mesh.m_positions.size() == 4 && mesh.m_positions[3].m_normal == (std::array<float, 3>{}));
+		CHECK(mesh.m_blends.size() == 4 && mesh.m_blends[3].m_weights == (std::array<float, 4>{}));
+	};
+	reject(0, 3); // belongs to the previous range
+	reject(9, 6); // crosses into the next range but still fits the buffer
+	reject(15, 3);
+	reject(9, std::numeric_limits<uint32_t>::max());
+	reject(9, 2);
+	reject(9, 0);
+	reject(7, 3);
+}
+
+TEST(mesh_slice_hidden_dress) {
+	const auto original = three_ranges();
+	const auto firsts = first_indices(original);
+	auto mesh = implicit_mesh(4);
+	mesh.m_name = "Dress";
+	mesh.m_parts = { { "DressA", 0, {}, {} }, { "DressB", 3, {}, {} }, { "DressC", 6, {}, {} } };
+	CHECK(take_game_triangles(original, mesh));
+	CHECK(mesh.m_keep_unmatched && mesh.m_parts.size() == 3);
+	for (const auto& part : mesh.m_parts)
+		CHECK(part.m_drawn && part.m_indices.empty() && part.m_game_slices.empty());
+
+	s_problem problem;
+	std::vector<uint32_t> slots;
+	auto legacy = mesh;
+	legacy.m_keep_unmatched = false;
+	CHECK(!drawn_mesh(legacy, firsts, problem) && problem.m_kind == problem_kind::not_supported);
+	auto incomplete = mesh;
+	if (!incomplete.m_parts.empty())
+		incomplete.m_parts.pop_back();
+	CHECK(!drawn_parts(incomplete, firsts, slots, problem) && problem.m_kind == problem_kind::not_supported);
+
+	auto drawn = drawn_parts(mesh, firsts, slots, problem);
+	const std::vector<uint32_t> expected{ 0, 1, 2 };
+	CHECK(drawn && drawn->m_sub_meshes.size() == 3 && slots == expected);
+	if (!drawn || drawn->m_sub_meshes.size() != 3 || slots != expected)
+		return;
+	join_parts(*drawn, slots);
+	const auto hidden = replace_geometry(original, *drawn);
+	CHECK(hidden.m_vertex_count && hidden.m_sub_meshes.size() == 3);
+	for (const auto& part : hidden.m_sub_meshes) {
+		const auto indices = sub_mesh_indices(hidden, part);
+		CHECK(indices.size() == 3 && indices[0] == indices[1] && indices[1] == indices[2]);
+	}
+}
+
 TEST(identity) {
 	const auto id = [](std::string_view name) {
 		const auto found = identity_of(name);

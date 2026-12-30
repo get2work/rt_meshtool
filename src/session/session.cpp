@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <system_error>
 
+#include "core/sp/sp.h"
 #include "core/version.h"
 #include "session/texts.h"
 #include "system/files.h"
@@ -24,11 +25,6 @@ namespace rt_meshtool {
 		return extension;
 	}
 
-	static void clear_up(const fs::path& models) {
-		tidy_models(models);
-		tidy_unpacked(models);
-	}
-
 	static const s_problem* first_blocking(const std::vector<s_problem>& problems) {
 		const auto found = std::find_if(problems.begin(), problems.end(), [](const s_problem& problem) { return problem.m_blocks; });
 		return found == problems.end() ? nullptr : &*found;
@@ -36,11 +32,10 @@ namespace rt_meshtool {
 
 	c_session::c_session(s_converter converter, const fs::path& start, bool self_update, std::string_view updated)
 		: m_converter(std::move(converter)), m_self_update(self_update) {
-		const auto found = find_scripts_folder(start);
-		m_status.m_outside = !found;
 		take_games();
-		if (found)
-			take_scripts(*found);
+		m_status.m_outside = !find_scripts_folder(start, selected_game_id()) && !find_scripts_folder(start);
+		if (!m_status.m_outside)
+			take_scripts(start);
 		find_reason();
 		if (m_self_update) {
 			m_status.m_update_shown = true;
@@ -55,6 +50,7 @@ namespace rt_meshtool {
 		set_wake({});
 		m_worker.cancel();
 		stop_update();
+		m_check = check_state::closing;
 		while (m_worker.busy() && !m_worker.poll())
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		while (m_update_worker.busy() && !m_update_worker.poll())
@@ -69,6 +65,8 @@ namespace rt_meshtool {
 			start_update();
 		if (m_status.m_convert_state == convert_state::running)
 			m_status.m_progress = m_worker.progress();
+		if (m_refresh_pending && !m_worker.busy() && !m_status.locked())
+			refresh();
 		if (!m_next_mod.empty() && !m_worker.busy())
 			open_mod(std::exchange(m_next_mod, {}));
 		find_reason();
@@ -80,10 +78,26 @@ namespace rt_meshtool {
 
 	// folders ---------------------------------------------------------------------------------------------------------
 
+	void c_session::check_scripts(const fs::path& folder) {
+		const auto id = selected_game_id();
+		if (id == game_id::silver_palace && !folder.empty() && !is_remote(folder)) {
+			const auto root = find_scripts_folder(folder, id);
+			if (root && !is_sp_output(models_folder(*root, id), game()->m_folder)) {
+				m_status.m_scripts = { *root, folder_state::no_access };
+				return;
+			}
+		}
+		m_status.m_scripts = open_scripts_folder(folder, id);
+	}
+
 	void c_session::take_scripts(const fs::path& folder) {
-		m_status.m_scripts = open_scripts_folder(folder);
-		if (m_status.m_scripts.m_state == folder_state::good)
-			clear_up(models());
+		m_scripts_start = folder;
+		check_scripts(m_scripts_start);
+		m_status.m_ask_replace = false;
+		if (m_status.m_scripts.m_state == folder_state::good && selected_game_id() == game_id::genshin) {
+			tidy_models(models(), selected_game_id());
+			tidy_unpacked(models());
+		}
 		m_status.m_models_message = {};
 		m_status.m_remove_blocked = false;
 		m_status.m_library_message = {};
@@ -101,34 +115,53 @@ namespace rt_meshtool {
 		return m_status.m_game >= 0 && m_status.m_game < static_cast<int>(m_status.m_games.size()) ? &m_status.m_games[m_status.m_game] : nullptr;
 	}
 
-	void c_session::take_games() {
+	void c_session::take_games(const s_game* preferred) {
 		const auto before = game() ? game()->m_folder : fs::path();
+		const auto before_id = selected_game_id();
+		const bool wrong_folder = !preferred && m_status.m_game_state == game_state::wrong_folder;
+		const auto before_version = game() ? game()->m_version : std::string();
 		m_status.m_games = find_games();
 		if (m_added_game) {
 			m_added_game = read_game(m_added_game->m_folder);
-			const auto known = [&](const s_game& each) { return same_folder(each.m_folder, m_added_game->m_folder); };
-			if (m_added_game && std::none_of(m_status.m_games.begin(), m_status.m_games.end(), known))
-				m_status.m_games.push_back(*m_added_game);
+			if (m_added_game) {
+				const auto known = [&](const s_game& each) {
+					return each.m_id == m_added_game->m_id && same_folder(each.m_folder, m_added_game->m_folder);
+				};
+				if (std::none_of(m_status.m_games.begin(), m_status.m_games.end(), known))
+					m_status.m_games.push_back(*m_added_game);
+			}
 		}
 		m_status.m_game = m_status.m_games.empty() ? -1 : 0;
+		const auto& folder = preferred ? preferred->m_folder : before;
+		const auto id = preferred ? preferred->m_id : before_id;
 		for (size_t i = 0; i < m_status.m_games.size(); ++i)
-			if (!before.empty() && m_status.m_games[i].m_folder == before)
+			if (!folder.empty() && m_status.m_games[i].m_id == id && same_folder(m_status.m_games[i].m_folder, folder))
 				m_status.m_game = static_cast<int>(i);
 		check_game();
-		read_waiting_mod();
+		if (before_id != selected_game_id() || (!before.empty() && (!game() || !same_folder(game()->m_folder, before))) ||
+			(before_id == game_id::silver_palace && game() && game()->m_version != before_version)) {
+			auto waiting = before.empty() ? std::move(m_unread) : fs::path();
+			invalidate_on_game_switch();
+			m_unread = std::move(waiting);
+		} else if (wrong_folder && !before.empty() && m_status.m_game_state == game_state::found && game()->m_version == before_version) {
+			// returning from the folder picker can itself cause a focus refresh
+			m_status.m_game_state = game_state::wrong_folder;
+		}
 	}
 
 	void c_session::check_game() {
 		const auto* const chosen = game();
-		const auto& versions = m_converter.m_versions;
+		const auto converter = m_converter.for_game(selected_game_id());
+		const auto& versions = converter.m_versions;
 		m_status.m_game_state = !chosen ? game_state::not_found
 			: chosen->m_version.empty() ? game_state::unreadable
+			: chosen->m_id == game_id::silver_palace && sp::build_fingerprint(chosen->m_version).empty() ? game_state::unreadable
 			: !versions.empty() && std::find(versions.begin(), versions.end(), chosen->m_version) == versions.end() ? game_state::unknown_version
 			: game_state::found;
 	}
 
 	void c_session::choose_game(const fs::path& folder) {
-		if (m_status.locked())
+		if (m_status.locked() || m_worker.busy())
 			return;
 		const auto chosen = read_game(folder);
 		if (!chosen) {
@@ -136,19 +169,19 @@ namespace rt_meshtool {
 			return;
 		}
 		m_added_game = chosen;
-		take_games();
-		for (size_t i = 0; i < m_status.m_games.size(); ++i)
-			if (same_folder(m_status.m_games[i].m_folder, chosen->m_folder))
-				m_status.m_game = static_cast<int>(i);
-		check_game();
-		list();
+		take_games(&*chosen);
+		refresh_folders();
 	}
 
 	void c_session::select_game(int index) {
-		if (m_status.locked() || index < 0 || index >= static_cast<int>(m_status.m_games.size()))
+		if (m_status.locked() || m_worker.busy() || index < 0 || index >= static_cast<int>(m_status.m_games.size()))
+			return;
+		if (m_status.m_game == index)
 			return;
 		m_status.m_game = index;
+		invalidate_on_game_switch();
 		check_game();
+		refresh_folders();
 	}
 
 	std::string c_session::drive() const {
@@ -161,13 +194,21 @@ namespace rt_meshtool {
 		m_status.m_models.clear();
 		if (m_status.m_scripts.m_state != folder_state::good)
 			return;
+		const auto chosen_id = selected_game_id();
+		const auto fingerprint = chosen_id == game_id::silver_palace ? sp::build_fingerprint(game()->m_version) : std::string();
 		for (auto& model : list_models(models())) {
+			if (model.m_manifest.m_game_id != chosen_id)
+				continue;
 			s_model_row row;
 			const auto& manifest = model.m_manifest;
-			// a model of an edition that is not installed here is not old, nobody knows
-			for (const auto& installed : m_status.m_games)
-				if (installed.m_edition == manifest.m_edition && !installed.m_version.empty())
-					row.m_update |= installed.m_version != manifest.m_version;
+			if (chosen_id == game_id::silver_palace) {
+				row.m_update = !fingerprint.empty() && manifest.m_build_fingerprint != fingerprint;
+			} else {
+				// a model of an edition that is not installed here is not old, nobody knows
+				for (const auto& installed : m_status.m_games)
+					if (installed.m_id == game_id::genshin && installed.m_edition == manifest.m_edition && !installed.m_version.empty())
+						row.m_update |= installed.m_version != manifest.m_version;
+			}
 			std::error_code ignored;
 			const auto source = m_sources.find(model.m_folder);
 			row.m_has_source = source != m_sources.end() && fs::exists(source->second.m_mod, ignored);
@@ -188,6 +229,9 @@ namespace rt_meshtool {
 	}
 
 	void c_session::start_removing(const fs::path& folder) {
+		const auto id = selected_game_id();
+		if (id != game_id::genshin)
+			return;
 		const auto done = [this](store_result result) {
 			m_status.m_models_message = { message_level::error, removed_text(result) };
 			m_status.m_remove_blocked = result == store_result::in_use;
@@ -195,8 +239,8 @@ namespace rt_meshtool {
 			if (result == store_result::done)
 				start_library();
 		};
-		const bool started = m_worker.start([models = models(), folder, done](std::stop_token) -> c_worker::finish {
-			const auto result = remove_model(models, folder);
+		const bool started = m_worker.start([models = models(), folder, done, id](std::stop_token) -> c_worker::finish {
+			const auto result = remove_model(models, folder, usual_patience, id);
 			return [done, result] { done(result); };
 		}, [done] { done(store_result::no_access); });
 		if (!started)
@@ -207,15 +251,19 @@ namespace rt_meshtool {
 	}
 
 	void c_session::start_library() {
-		if (!m_converter.m_library || m_status.m_scripts.m_state != folder_state::good || !game() || m_worker.busy())
+		const auto id = selected_game_id();
+		if (id != game_id::genshin || m_status.m_scripts.m_state != folder_state::good || !game() || m_worker.busy())
+			return;
+		const auto library = m_converter.for_game(id).m_library;
+		if (!library)
 			return;
 		s_library_request request;
 		request.m_scripts = m_status.m_scripts.m_path;
 		request.m_game = game()->m_folder;
-		request.m_game_running = game_running();
+		request.m_game_running = game_running(id);
 		const auto take = [this](const s_library_result& result) { m_status.m_library_message = library_message(result); };
-		m_worker.start([this, request, take](std::stop_token cancel) -> c_worker::finish {
-			const auto result = m_converter.m_library(request, [this](const s_progress& progress) { m_worker.report(progress); }, cancel);
+		m_worker.start([this, request, take, library](std::stop_token cancel) -> c_worker::finish {
+			const auto result = library(request, [this](const s_progress& progress) { m_worker.report(progress); }, cancel);
 			return [take, result] { take(result); };
 		}, [take] {
 			s_library_result result;
@@ -244,20 +292,26 @@ namespace rt_meshtool {
 		m_status.m_mod_message = std::move(message);
 	}
 
+	bool c_session::accepts_source(const fs::path& path) const {
+		if (selected_game_id() == game_id::silver_palace || (!game() && m_converter.m_sp.m_inspect))
+			return is_local_sp_source(path);
+		return true;
+	}
+
 	void c_session::drop(const std::vector<fs::path>& paths) {
 		if (paths.empty() || m_status.locked())
 			return;
-		std::error_code ignored;
-		if (paths.size() == 1 && fs::is_directory(paths[0] / "rt_genshin", ignored)) {
-			choose_scripts(paths[0]);
-			return;
-		}
 		if (paths.size() == 1) {
-			open_mod(paths[0]);
+			const auto& path = paths.front();
+			std::error_code ignored;
+			if (accepts_source(path) && (fs::is_directory(path / "rt_genshin", ignored) || fs::is_directory(path / "rt_sp", ignored)))
+				choose_scripts(path);
+			else
+				open_mod(path);
 			return;
 		}
 		clear_mod({});
-		refuse_mod({ message_level::warning, "Drop one folder or .zip at a time." });
+		refuse_mod({ message_level::warning, "Drop one file or folder at a time." });
 	}
 
 	void c_session::clear_mod(const fs::path& mod) {
@@ -269,6 +323,9 @@ namespace rt_meshtool {
 		m_unread.clear();
 		m_again.reset();
 		m_again_inner.clear();
+		m_status.m_ask_replace = false;
+		m_status.m_progress = {};
+		m_status.m_mod_serial = 0;
 		m_status.m_mod = mod;
 		m_status.m_mod_state = mod_state::none;
 		m_status.m_mod_message = {};
@@ -294,61 +351,91 @@ namespace rt_meshtool {
 		}
 
 		clear_mod(mod);
+		const auto id = selected_game_id();
+		const auto converter = m_converter.for_game(id);
+		if (id == game_id::silver_palace && !converter.m_inspect)
+			return refuse_mod({ message_level::warning, "Silver Palace inspection is unavailable in this version." });
+		if (id == game_id::silver_palace && sp::build_fingerprint(game()->m_version).empty())
+			return refuse_mod(game_message(game_state::unreadable, game()->m_version, id));
+		if (!accepts_source(mod))
+			return refuse_mod({ message_level::warning, "Choose a local file or folder without redirects." });
 		std::error_code error;
 		const auto kind = fs::status(mod, error).type();
 		if (kind == fs::file_type::not_found)
 			return refuse_mod({ message_level::warning, "This mod is no longer there. Choose it again." });
-		if (kind == fs::file_type::directory)
-			return read_mod(mod);
-		if (kind != fs::file_type::regular)
+		const bool directory = kind == fs::file_type::directory;
+		if (!directory && kind != fs::file_type::regular)
 			return refuse_mod(mod_message(s_problem{ problem_kind::no_access }));
 
-		const auto extension = lower_extension(mod);
-		if (extension == ".ini")
+		const auto extension = directory ? std::string() : lower_extension(mod);
+		const bool mesh = extension == ".glb" || extension == ".fbx" || extension == ".uasset";
+		if (!game() && (converter.m_inspect || m_converter.m_sp.m_inspect) &&
+			(directory || extension == ".zip" || extension == ".ini" || (mesh && m_converter.m_sp.m_inspect))) {
+			m_unread = mod;
+			return refuse_mod({ message_level::warning, "Choose the game folder above to inspect this mod." });
+		}
+		if (directory)
+			return read_mod(mod);
+		if (mesh) {
+			if (id == game_id::silver_palace)
+				return read_mod(mod);
+			if (m_converter.m_sp.m_inspect)
+				return refuse_mod({ message_level::warning, "Choose the Silver Palace game folder first, then open this file again." });
+		}
+		if (id == game_id::genshin && extension == ".ini")
 			return read_mod(mod.parent_path());
+		if (id == game_id::silver_palace && extension != ".zip")
+			return refuse_mod({ message_level::warning, "Choose a .glb, .fbx, .uasset, folder or .zip to inspect." });
 		if (extension != ".zip")
 			return refuse_mod({ message_level::warning, "This app opens folders and .zip files. Extract this file first, then drop the folder." });
-		if (!m_converter.ready()) {
+		if (!converter.m_inspect) {
 			m_status.m_mod_state = mod_state::unread;
 			return;
 		}
-		if (!m_converter.m_unpack)
+		if (!converter.m_unpack)
 			return refuse_mod({ message_level::warning, "This version cannot open .zip files yet. Extract it first, then drop the folder." });
 		if (m_status.m_scripts.m_state != folder_state::good)
 			return refuse_mod({ message_level::warning, "Choose the scripts folder first, then this zip again." });
 
 		m_status.m_mod_state = mod_state::reading;
 		const auto take = [this, serial = m_mod_serial](const s_unpacked& unpacked) {
-			if (serial != m_mod_serial)
+			if (m_check == check_state::closing)
+				return;
+			// recheck the game between unpacking and starting the inspector
+			if (m_refresh_pending)
+				refresh();
+			if (serial != m_mod_serial || !m_next_mod.empty())
 				return;
 			if (unpacked.m_status != unpack_status::done)
 				return refuse_mod(mod_message(unpacked.m_status));
 			m_unpacked = unpacked.m_keep;
 			read_mod(unpacked.m_folder);
 		};
-		m_worker.start([this, mod, models = models(), take](std::stop_token cancel) -> c_worker::finish {
-			const auto unpacked = m_converter.m_unpack(mod, models, cancel);
+		const auto installed = game() ? game()->m_folder : fs::path();
+		m_worker.start([mod, models = models(), take, id, installed, unpack = converter.m_unpack](std::stop_token cancel) -> c_worker::finish {
+			if (id == game_id::silver_palace && (!is_local_sp_source(mod) || !is_sp_output(models, installed)))
+				return [take] { take({ unpack_status::no_access }); };
+			const auto unpacked = unpack(mod, models, cancel);
 			return [take, unpacked] { take(unpacked); };
 		}, [take] { take({}); });
 	}
 
 	void c_session::read_mod(const fs::path& folder) {
-		if (!m_converter.ready()) {
+		const auto inspect_mod = m_converter.for_game(selected_game_id()).m_inspect;
+		if (!inspect_mod || !game()) {
 			m_status.m_mod_state = mod_state::unread;
 			return;
 		}
-		if (!game()) {
-			m_unread = folder;
-			return refuse_mod({ message_level::warning, "Genshin's folder is needed to recognise the character. Choose it above." });
-		}
+		if (folder != m_status.m_mod && !accepts_source(folder))
+			return refuse_mod(mod_message(s_problem{ problem_kind::no_access }));
 		m_status.m_mod_state = mod_state::reading;
 		m_status.m_mod_message = {};
 		const auto take = [this, folder, serial = m_mod_serial](const s_inspection& inspection) {
 			if (serial == m_mod_serial)
 				take_inspection(folder, inspection);
 		};
-		m_worker.start([this, folder, take, installed = game()->m_folder](std::stop_token cancel) -> c_worker::finish {
-			const auto inspection = m_converter.m_inspect(folder, installed, cancel);
+		m_worker.start([inspect_mod, folder, take, installed = game()->m_folder](std::stop_token cancel) -> c_worker::finish {
+			const auto inspection = inspect_mod(folder, installed, cancel);
 			return [take, inspection] { take(inspection); };
 		}, [take] {
 			s_inspection nothing;
@@ -359,7 +446,7 @@ namespace rt_meshtool {
 
 	void c_session::read_waiting_mod() {
 		if (!m_unread.empty() && game() && !m_worker.busy())
-			read_mod(std::exchange(m_unread, {}));
+			open_mod(std::exchange(m_unread, {}));
 	}
 
 	void c_session::take_inspection(const fs::path& folder, s_inspection inspection) {
@@ -401,7 +488,8 @@ namespace rt_meshtool {
 		}
 
 		const auto* const problem = first_blocking(found.m_problems);
-		if (!problem && !found.m_character_id.empty()) {
+		const bool silver_palace = selected_game_id() == game_id::silver_palace;
+		if (!problem && (!found.m_character_id.empty() || (silver_palace && !found.m_parts.empty()))) {
 			m_status.m_mod_state = mod_state::ready;
 			m_status.m_mod_folder = folder;
 			m_status.m_mod_serial = m_mod_serial;
@@ -409,7 +497,10 @@ namespace rt_meshtool {
 			return;
 		}
 		const s_problem unknown{ problem_kind::unknown_character };
-		refuse_mod(mod_message(problem ? *problem : unknown));
+		if (silver_palace)
+			refuse_mod({ message_level::warning, problem && !problem->m_text.empty() ? problem->m_text : "No supported Silver Palace mesh was found." });
+		else
+			refuse_mod(mod_message(problem ? *problem : unknown));
 		if (problem) {
 			m_status.m_mod_place = place_text(*problem);
 			m_status.m_details = details_text(found.m_problems, {});
@@ -436,7 +527,9 @@ namespace rt_meshtool {
 
 	void c_session::find_reason() {
 		auto& reason = m_status.m_convert_off;
-		if (!m_converter.ready())
+		if (selected_game_id() == game_id::silver_palace)
+			reason = m_converter.m_sp.m_inspect ? "Silver Palace supports offline inspection and preview only" : "Silver Palace inspection is unavailable in this version";
+		else if (!m_converter.ready())
 			reason = cannot_convert_yet;
 		else if (m_status.m_scripts.m_state != folder_state::good)
 			reason = "Choose the scripts folder first";
@@ -445,7 +538,7 @@ namespace rt_meshtool {
 		else if (m_status.m_game_state == game_state::unreadable)
 			reason = "Genshin's files could not be read";
 		else if (m_status.m_game_state != game_state::found && !game())
-			reason = "Genshin was not found";
+			reason = "Choose the game folder first";
 		else if (m_status.m_mod_state == mod_state::reading)
 			reason = "The mod is still being read";
 		else if (m_status.m_mod_state == mod_state::refused)
@@ -468,7 +561,7 @@ namespace rt_meshtool {
 		name.erase(0, name.find_first_not_of(' '));
 		name.erase(name.find_last_not_of(' ') + 1);
 
-		const auto place = find_place(models(), m_status.m_inspection.m_character_id, name);
+		const auto place = find_place(models(), m_status.m_inspection.m_character_id, name, selected_game_id());
 		m_place = place.m_folder;
 		m_status.m_ask_replace = place.m_taken;
 		if (!place.m_taken)
@@ -481,6 +574,12 @@ namespace rt_meshtool {
 	}
 
 	void c_session::start_conversion() {
+		const auto id = selected_game_id();
+		if (id != game_id::genshin || !game() || m_worker.busy())
+			return;
+		const auto convert_mod = m_converter.for_game(id).m_convert;
+		if (!convert_mod)
+			return;
 		m_status.m_convert_message = {};
 		m_status.m_details.clear();
 		m_status.m_notes.clear();
@@ -505,14 +604,14 @@ namespace rt_meshtool {
 			request.m_options.push_back(static_cast<uint32_t>(option));
 
 		m_status.m_convert_state = convert_state::running;
-		m_worker.start([this, request, models = models(), place = m_place](std::stop_token cancel) -> c_worker::finish {
-			auto result = m_converter.m_convert(request, [this](const s_progress& progress) { m_worker.report(progress); }, cancel);
+		m_worker.start([this, request, models = models(), place = m_place, id, convert_mod](std::stop_token cancel) -> c_worker::finish {
+			auto result = convert_mod(request, [this](const s_progress& progress) { m_worker.report(progress); }, cancel);
 			auto stored = store_result::refused;
 			if (result.m_status == convert_status::done) {
 				if (cancel.stop_requested())
 					result.m_status = convert_status::cancelled;
 				else
-					stored = place_model(models, request.m_output, place);
+					stored = place_model(models, request.m_output, place, usual_patience, id);
 			}
 			return [this, result, stored] { end_conversion(result, stored); };
 		}, [this] {
@@ -571,13 +670,14 @@ namespace rt_meshtool {
 	}
 
 	void c_session::save_again() {
-		if (m_status.m_convert_state != convert_state::blocked)
+		const auto id = selected_game_id();
+		if (id != game_id::genshin || m_status.m_convert_state != convert_state::blocked)
 			return;
 		const auto done = [this](store_result stored) {
 			end_conversion({ convert_status::done, std::exchange(m_left_out, {}) }, stored);
 		};
-		if (m_worker.start([models = models(), work = m_work, place = m_place, done](std::stop_token) -> c_worker::finish {
-			const auto stored = place_model(models, work, place);
+		if (m_worker.start([models = models(), work = m_work, place = m_place, done, id](std::stop_token) -> c_worker::finish {
+			const auto stored = place_model(models, work, place, usual_patience, id);
 			return [done, stored] { done(stored); };
 		}, [done] { done(store_result::no_access); }))
 			m_status.m_convert_state = convert_state::saving;
@@ -591,6 +691,8 @@ namespace rt_meshtool {
 	void c_session::cancel_for_close() {
 		stop_update();
 		m_check = check_state::closing;
+		m_refresh_pending = false;
+		m_next_mod.clear();
 		cancel();
 	}
 
@@ -607,16 +709,41 @@ namespace rt_meshtool {
 		}
 	}
 
-	void c_session::refresh() {
-		if (m_status.locked() || m_worker.busy())
-			return;
-		auto& scripts = m_status.m_scripts;
-		std::error_code ignored;
-		if (scripts.m_state == folder_state::good ? !fs::is_directory(models(), ignored) : scripts.m_state != folder_state::empty)
-			scripts = open_scripts_folder(scripts.m_path); // the user can have changed something about it
-		if (m_status.m_game_state != game_state::wrong_folder)
-			take_games();
+	void c_session::invalidate_on_game_switch() {
+		// the selected game just changed: drop everything tied to the old one.
+		// callers already refused when m_worker.busy(), so nothing in flight to cancel.
+		clear_mod({});
+		m_status.m_models.clear();
+		m_status.m_models_message = {};
+		m_status.m_library_message = {};
+		m_status.m_remove_blocked = false;
+		m_removing.clear();
+		m_place.clear();
+		m_running_name.clear();
+		m_left_out.clear();
+		m_sources.clear();
+	}
+
+	game_id c_session::selected_game_id() const {
+		const auto* const g = game();
+		return g ? g->m_id : game_id::genshin;
+	}
+
+	void c_session::refresh_folders() {
+		check_scripts(m_scripts_start);
 		list();
+		read_waiting_mod();
+		find_reason();
+	}
+
+	void c_session::refresh() {
+		if (m_check == check_state::closing)
+			return;
+		m_refresh_pending = m_status.locked() || m_worker.busy();
+		if (m_refresh_pending)
+			return;
+		take_games();
+		refresh_folders();
 	}
 
 	// update ----------------------------------------------------------------------------------------------------------
@@ -714,7 +841,7 @@ namespace rt_meshtool {
 		if (m_check == check_state::closing)
 			return;
 		set_check(!m_status.m_update_check);
-		if (m_status.m_scripts.m_state == folder_state::good)
+		if (m_status.m_scripts.m_state == folder_state::good && (selected_game_id() != game_id::silver_palace || is_sp_output(models(), game()->m_folder)))
 			set_update_enabled(m_status.m_scripts.m_path, m_status.m_update_check);
 	}
 }

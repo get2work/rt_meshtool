@@ -50,6 +50,7 @@ s_action c_page::draw(c_ui_context& ui, c_widgets& widgets, const s_status& stat
 	m_ui = &ui;
 	m_widgets = &widgets;
 	m_status = &status;
+	m_game = page_game(status);
 	m_form = &form;
 	m_focused = focused;
 	m_covered = covered;
@@ -88,7 +89,7 @@ s_action c_page::draw(c_ui_context& ui, c_widgets& widgets, const s_status& stat
 				if (ready) {
 					auto preview = fixed_group();
 					preview.m_column = m_split ? 1 : 0;
-					if (const auto group = ui.group("preview", "Model preview", preview)) {
+					if (const auto group = ui.group("preview", silver_palace() ? "Geometry preview" : "Model preview", preview)) {
 						const auto id = ui.push_id(m_mod_serial);
 						draw_preview(m_turn, m_previews, form.m_options);
 					}
@@ -174,19 +175,30 @@ void c_page::draw_folders() {
 		m_widgets->path_box("path", to_text(scripts.m_path), "No folder chosen");
 		button("browse", "Browse..", action::browse_scripts);
 	}
-	message_row("scripts text", scripts_message(scripts.m_state));
-	if (m_status->m_outside)
+	auto scripts_text = scripts_message(scripts.m_state);
+	if (silver_palace()) {
+		if (scripts.m_state == folder_state::good)
+			scripts_text.m_text = "ZIP files use rt_sp\\models for temporary files.";
+		else if (scripts.m_state == folder_state::wrong || scripts.m_state == folder_state::empty)
+			scripts_text.m_text = "For ZIP files, choose the scripts folder containing rt_sp.";
+		else if (scripts.m_state == folder_state::no_access)
+			scripts_text.m_text = "Choose a writable local scripts folder outside the game folder.";
+	} else if (!m_game && (scripts.m_state == folder_state::wrong || scripts.m_state == folder_state::good)) {
+		scripts_text = { message_level::note, "Select a game to check the scripts folder." };
+	}
+	message_row("scripts text", scripts_text);
+	if (m_status->m_outside && !silver_palace())
 		message_row("outside", { message_level::note, "Tip: put rt_meshtool.exe into your scripts folder, then it finds the folder by itself. From here it has to ask at each start." });
 
 	const auto& games = m_status->m_games;
 	if (const auto row = m_ui->row("game", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::fixed(button_width) })) {
-		name_cell("Genshin");
+		name_cell("Game");
 		if (games.empty()) {
 			m_widgets->path_box("none", {}, "Not found");
 		} else {
 			std::vector<std::string> names;
 			for (const auto& game : games) {
-				const auto name = game_name(game) + " - ";
+				const auto name = (game.m_id == game_id::silver_palace ? "" : "Genshin Impact ") + game_name(game) + " - ";
 				names.push_back(name + m_widgets->shortened(to_text(game.m_folder), m_game_room - m_ui->measure(name).m_x));
 			}
 			int chosen = m_status->m_game;
@@ -196,11 +208,21 @@ void c_page::draw_folders() {
 		}
 		button("browse", "Browse..", action::browse_game);
 	}
-	const auto* const game = m_status->m_game >= 0 && m_status->m_game < static_cast<int>(games.size()) ? &games[static_cast<size_t>(m_status->m_game)] : nullptr;
-	auto text = game_message(m_status->m_game_state, game ? game->m_version : std::string());
-	if (game && m_status->m_game_state == game_state::wrong_folder) // "this folder" would be the one above
-		text.m_text = "GenshinImpact.exe is not in the folder you chose. The one above stays.";
+	auto text = game_message(m_status->m_game_state, m_game ? m_game->m_version : std::string(), m_game ? m_game->m_id : game_id::genshin);
+	if (m_status->m_game_state == game_state::wrong_folder && m_game)
+		text.m_text = "No supported game in that folder. The selection above has not changed.";
+	else if (!m_game)
+		text.m_text = "Choose the Genshin Impact or Silver Palace installation folder.";
 	message_row("game text", text);
+
+	if (silver_palace()) {
+		message_row("sp inspection", { message_level::note, "For packaged mods, choose a folder or ZIP with matching .utoc and .ucas files. A matching .pak is optional. Cooked previews need supported inline LOD0 data. Rig checks compare bone names and hierarchy only." });
+	} else if (m_game && m_status->m_game_state == game_state::found && scripts.m_state == folder_state::good) {
+		if (const auto dest_row = m_ui->row("destination", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+			name_cell("Models to");
+			m_widgets->path_box("dest", to_text(models_folder(scripts.m_path, m_game->m_id)), {});
+		}
+	}
 
 	if (m_status->m_update_shown) {
 		if (const auto row = m_ui->row("update", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
@@ -216,7 +238,7 @@ void c_page::draw_folders() {
 // mod -------------------------------------------------------------------------------------------------------------
 
 void c_page::draw_mod() {
-	const auto group = m_ui->group("mod", "Mod", fixed_group());
+	const auto group = m_ui->group("mod", silver_palace() ? "Silver Palace inspection" : "Mod", fixed_group());
 	if (!group)
 		return;
 	{
@@ -244,13 +266,16 @@ void c_page::draw_drop_area() {
 		s_ui_label_desc text;
 		text.m_align = ui_align::center;
 		text.m_semibold = true;
-		m_ui->draw_text(area.m_bounds, m_no_drop ? "Choose a mod folder or .zip with the buttons" : "Drop a mod folder or .zip here", text);
+		if (silver_palace())
+			m_ui->draw_text(area.m_bounds, m_no_drop ? "Choose a folder or file below" : "Drop a folder, .uasset, .glb, .fbx or .zip here", text);
+		else
+			m_ui->draw_text(area.m_bounds, m_no_drop ? "Choose a mod folder or .zip with the buttons" : "Drop a mod folder or .zip here", text);
 	}
 	m_ui->space(4.f);
 	if (const auto row = m_ui->row("choose", { s_ui_track::flex(), s_ui_track::fixed(button_width), s_ui_track::fixed(button_width), s_ui_track::flex() })) {
 		m_ui->space(0.f);
 		button("folder", "Folder..", action::browse_mod);
-		button("zip", "Zip..", action::browse_zip);
+		button("zip", silver_palace() ? "File.." : "Zip..", action::browse_zip);
 		m_ui->space(0.f);
 	}
 	if (m_no_drop) {
@@ -266,13 +291,13 @@ void c_page::draw_drop_area() {
 void c_page::draw_found_mod() {
 	const auto& status = *m_status;
 	if (const auto row = m_ui->row("path", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::fixed(button_width), s_ui_track::fixed(button_width) })) {
-		name_cell("Mod");
+		name_cell(silver_palace() ? "Source" : "Mod");
 		m_widgets->path_box("path", to_text(status.m_mod), {});
 		button("folder", "Folder..", action::browse_mod);
-		button("zip", "Zip..", action::browse_zip);
+		button("zip", silver_palace() ? "File.." : "Zip..", action::browse_zip);
 	}
 	if (!status.m_mods.empty()) {
-		message_row("several", { message_level::note, "This folder holds " + std::to_string(status.m_mods.size()) + " mods. Choose one." });
+		message_row("several", { message_level::note, "This folder holds " + std::to_string(status.m_mods.size()) + (silver_palace() ? " assets. Choose one." : " mods. Choose one.") });
 		const auto row = m_ui->row("mods", { s_ui_track::fixed(name_width), s_ui_track::flex() });
 		name_cell("Which one");
 		if (m_widgets->choice("mods", m_form->m_mod, status.m_mods))
@@ -281,7 +306,7 @@ void c_page::draw_found_mod() {
 
 	switch (status.m_mod_state) {
 	case mod_state::reading:
-		message_row("state", { message_level::note, "Reading the mod.." });
+		message_row("state", { message_level::note, silver_palace() ? "Inspecting assets.." : "Reading the mod.." });
 		return;
 	case mod_state::refused:
 		message_row("state", status.m_mod_message);
@@ -312,6 +337,14 @@ void c_page::draw_convert() {
 	line.m_bounds.m_top += 6.f;
 	line.m_bounds.m_bottom -= 6.f;
 	m_ui->paint(line);
+	if (silver_palace()) {
+		const auto row = m_ui->row("convert row", { s_ui_track::flex(), s_ui_track::fixed(button_width) });
+		const char* reason = "Inspection and preview only. No conversion, library updates or mounting.";
+		message({ message_level::note, reason });
+		const auto off = m_ui->disabled(true, reason);
+		button("convert", "Convert", action::none, true);
+		return;
+	}
 	if (status.m_convert_state == convert_state::running || status.m_convert_state == convert_state::stopping || status.m_convert_state == convert_state::saving) {
 		const bool stopping = status.m_convert_state == convert_state::stopping, saving = status.m_convert_state == convert_state::saving;
 		const float fraction = saving ? 1.f : status.m_progress.m_fraction;
@@ -365,17 +398,19 @@ void c_page::draw_convert() {
 // models ----------------------------------------------------------------------------------------------------------
 
 void c_page::draw_models() {
-	const auto group = m_ui->group("models", "Converted models", fixed_group());
+	if (silver_palace() && m_status->m_models.empty())
+		return;
+	const auto group = m_ui->group("models", silver_palace() ? "Saved models (read only)" : "Converted models", fixed_group());
 	if (!group)
 		return;
 	const auto& status = *m_status;
 	if (!status.m_models_message.m_text.empty()) {
 		const auto row = m_ui->row("message", { s_ui_track::flex(), s_ui_track::content() });
 		message(status.m_models_message);
-		if (status.m_remove_blocked)
+		if (!silver_palace() && status.m_remove_blocked)
 			button("again", "Try again", action::remove_again);
 	}
-	if (!status.m_library_message.m_text.empty())
+	if (!silver_palace() && !status.m_library_message.m_text.empty())
 		message(status.m_library_message);
 	if (status.m_models.empty()) {
 		message({ message_level::note, status.m_scripts.m_state == folder_state::good ? "No converted models yet." : "Your models appear here once the scripts folder is chosen." });
@@ -393,6 +428,7 @@ uint64_t c_page::revision(const s_model& model) {
 	id = c_ui_key(manifest.m_character_id).hash(id);
 	id = c_ui_key(manifest.m_outfit_id).hash(id);
 	id = c_ui_key(manifest.m_version).hash(id);
+	id = c_ui_key(manifest.m_game_id).hash(id);
 	id = c_ui_key(manifest.m_edition).hash(id);
 	for (const auto& [name, option] : manifest.m_variants)
 		id = c_ui_key(option).hash(c_ui_key(name).hash(id));
@@ -408,13 +444,14 @@ void c_page::draw_model(int index) {
 	const auto id = m_ui->push_id(to_text(model.m_folder));
 	const auto version_id = m_ui->push_id(revision(model));
 	const auto height = m_ui->override_metric(&s_ui_metrics::m_row, card_side);
-	const bool again = row_data.m_update && row_data.m_has_source;
+	const bool sp = manifest.m_game_id == game_id::silver_palace;
+	const bool again = !sp && row_data.m_update && row_data.m_has_source;
 	const bool narrow = m_ui->renderer().target_size().m_x < 800.f;
 	const auto row = m_ui->row("model", { s_ui_track::fixed(card_side), s_ui_track::flex(), s_ui_track::fixed(84.f),
 		s_ui_track::fixed(again ? 136.f : 86.f), s_ui_track::fixed(button_width) });
 	const auto card = std::find_if(manifest.m_files.begin(), manifest.m_files.end(), [](const s_manifest_file& file) { return file.m_name == card_name; });
 	const bool clicked = m_widgets->card("card", model.m_folder / "card.png", card == manifest.m_files.end() ? std::string() : card->m_sha256, manifest.m_character, card_side);
-	const auto made_for = edition_name(manifest.m_edition) + " " + manifest.m_version;
+	const auto made_for = (sp ? "Silver Palace" : edition_name(manifest.m_edition)) + " " + manifest.m_version;
 	const auto text = m_ui->item("text", ui_role::none, { 0.f, card_side });
 	if (text.m_visible) {
 		auto upper = text.m_bounds, lower = text.m_bounds, detail = text.m_bounds;
@@ -428,14 +465,14 @@ void c_page::draw_model(int index) {
 			name.m_color = more.m_color = ui_color::text_disabled;
 		auto line = manifest.m_character + ", " + manifest.m_outfit;
 		if (model.m_damaged)
-			line = "Files are missing or changed. Convert it again.";
-		else if (row_data.m_update && !again)
+			line = sp ? "Files are missing or changed." : "Files are missing or changed. Convert it again.";
+		else if (!sp && row_data.m_update && !again)
 			line = "Drop the mod again to update it.";
 		m_widgets->draw_text(upper, manifest.m_name, name, text.m_hovered);
 		m_widgets->draw_text(lower, line, more, text.m_hovered);
 		if (text.m_enabled && (model.m_damaged || row_data.m_update))
 			more.m_color = model.m_damaged ? ui_color::status_error : ui_color::status_warning;
-		const auto detail_text = model.m_damaged ? "Damaged" : row_data.m_update ? "Update available" : made_for;
+		const auto detail_text = model.m_damaged ? "Damaged" : row_data.m_update ? (sp ? "Different game build" : "Update available") : made_for;
 		m_widgets->draw_text(detail, detail_text, more, text.m_hovered);
 		if (narrow || model.m_damaged || row_data.m_update)
 			m_ui->tooltip(manifest.m_name + " / " + line + " / " + made_for);
@@ -451,6 +488,7 @@ void c_page::draw_model(int index) {
 		size.m_align = ui_align::end;
 		m_ui->label(size_text(model.m_bytes), size);
 	}
-	if (button("remove", "Remove", action::none))
+	const auto read_only = m_ui->disabled(sp, "Silver Palace models are read only");
+	if (button("remove", "Remove", action::none) && !sp)
 		ask_remove(model);
 }

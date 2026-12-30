@@ -13,7 +13,7 @@
 * @return Empty if the user changed their mind.
 */
 std::filesystem::path browse_folder(HWND owner, const wchar_t* title);
-std::filesystem::path browse_zip(HWND owner, const wchar_t* title);
+std::filesystem::path browse_mod_file(HWND owner, bool silver_palace);
 
 std::vector<std::filesystem::path> dropped_paths(HDROP drop); // and frees drop
 

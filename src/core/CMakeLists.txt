@@ -9,7 +9,7 @@ execute_process(
 # new files are found by themselves, nobody has to name them here
 file(GLOB_RECURSE game_sources CONFIGURE_DEPENDS game/*.cpp game/*.h unity/*.cpp unity/*.h)
 file(GLOB_RECURSE mod_sources CONFIGURE_DEPENDS mod/*.cpp mod/*.h image/*.cpp image/*.h)
-file(GLOB build_sources CONFIGURE_DEPENDS *.cpp *.h build/*.cpp build/*.h)
+file(GLOB build_sources CONFIGURE_DEPENDS *.cpp *.h build/*.cpp build/*.h sp/*.cpp sp/*.h)
 
 # one library for each part, so that each can be built and tested without the others
 function(add_core_library name)
@@ -37,4 +37,4 @@ endif()
 
 add_core_library(rt_meshtool_core ${build_sources})
 target_compile_definitions(rt_meshtool_core PRIVATE RT_MESHTOOL_VERSION="${PROJECT_VERSION}" RT_MESHTOOL_COMMIT="${commit}")
-target_link_libraries(rt_meshtool_core PUBLIC rt_meshtool_mod rt_meshtool_game)
+target_link_libraries(rt_meshtool_core PUBLIC rt_meshtool_mod rt_meshtool_game PRIVATE miniz)

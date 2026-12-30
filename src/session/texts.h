@@ -10,7 +10,8 @@
 // every sentence that depends on a state, in one place
 namespace rt_meshtool {
 	s_message scripts_message(folder_state state);
-	s_message game_message(game_state state, std::string_view version); // empty if it was found
+	s_message game_message(game_state state, std::string_view version); // empty if it was found, genshin wording
+	s_message game_message(game_state state, std::string_view version, game_id id); // game-aware overload
 	std::string stage_text(convert_stage stage);
 	std::string size_text(uint64_t bytes); // "32 MB"
 

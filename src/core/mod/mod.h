@@ -70,10 +70,11 @@ namespace rt_meshtool {
 	struct s_mod_part {
 		std::string m_name;
 		uint32_t m_first_index = 0;      // in the game's index buffer. several parts can have the same
-		std::vector<uint32_t> m_indices; // whole triangles, each index checked. empty: the mod hides this range
+		std::vector<uint32_t> m_indices; // whole triangles, each index checked. empty without slices: hidden
 		texture_files m_textures;
 		std::string m_condition;         // as in the ini, empty without one
 		bool m_drawn = true;             // false: not with the chosen options
+		std::vector<std::array<uint32_t, 2>> m_game_slices; // absolute first index and count, in draw order until take_game_triangles
 	};
 
 	struct s_mod_mesh {
@@ -86,7 +87,11 @@ namespace rt_meshtool {
 		std::vector<std::array<float, 2>> m_uvs; // m_uv_sets for each vertex, one vertex after the other
 		std::vector<s_mod_part> m_parts;         // by m_first_index, else in the order of the ini
 		bool m_hides_rest = false;               // true: index ranges of the game without a part are not drawn either
-		bool m_game_triangles = false;           // true: the ini has no index section, the game draws its own with these vertices. m_parts is empty then
+		bool m_game_triangles = false;           // true: the ini has no index section, the game draws its own with these vertices
+		bool m_keep_unmatched = false;           // per-range overrides only: the game still draws ranges without an active part
+		bool m_all_hidden = false;               // take_game_triangles matched an explicit hide for every range
+
+		bool needs_game_triangles() const { return m_game_triangles || m_keep_unmatched; }
 	};
 
 	struct s_mod {
@@ -116,7 +121,7 @@ namespace rt_meshtool {
 	std::optional<std::vector<uint8_t>> read_mod_file(const std::filesystem::path& folder, const std::filesystem::path& file, s_problem& problem);
 
 	/*
-	* @brief Gives vertices without a normal or a weight those of their triangles. For a mesh with m_game_triangles, after its parts were filled in.
+	* @brief Gives vertices without a normal or a weight those of their triangles. For a mesh using the game's triangles, after its parts were filled in.
 	* @return How many weights were missing, nothing if no vertex has any.
 	*/
 	std::optional<size_t> repair_vertices(s_mod_mesh& mesh);
@@ -133,7 +138,7 @@ namespace rt_meshtool {
 		std::vector<std::array<uint8_t, 4>> m_colors;
 		uint32_t m_uv_sets = 0;
 		std::vector<std::array<float, 2>> m_uvs;
-		std::vector<s_drawn_sub_mesh> m_sub_meshes; // one for each of the game's
+		std::vector<s_drawn_sub_mesh> m_sub_meshes; // one for each of the game's, except between drawn_parts and join_parts
 	};
 
 	/*
@@ -142,4 +147,18 @@ namespace rt_meshtool {
 	* @return Nothing if the parts do not fit the game's sub-meshes, or nothing at all is drawn.
 	*/
 	std::optional<s_drawn_mesh> drawn_mesh(const s_mod_mesh& mesh, std::span<const uint32_t> first_indices, s_problem& problem);
+
+	/*
+	* @param materials - on success, the index in first_indices for each temporary sub-mesh.
+	* @brief Like drawn_mesh, but keeps consecutive draws with different textures apart for packing.
+	* A hidden range keeps one empty sub-mesh. A fully hidden per-range mesh needs one degenerate triangle to be written.
+	* Different material maps in one range cannot be packed.
+	*/
+	std::optional<s_drawn_mesh> drawn_parts(const s_mod_mesh& mesh, std::span<const uint32_t> first_indices, std::vector<uint32_t>& materials, s_problem& problem);
+
+	/*
+	* @param materials - as returned by drawn_parts for this mesh.
+	* @brief After all textures are packed, puts each range back together with its new indices in draw order.
+	*/
+	void join_parts(s_drawn_mesh& mesh, std::span<const uint32_t> materials);
 }

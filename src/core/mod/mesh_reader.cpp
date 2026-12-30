@@ -43,12 +43,13 @@ namespace rt_meshtool {
 		return std::nullopt;
 	}
 
-	static const s_ini_item* find_key(const std::vector<s_ini_item>& body, std::string_view key) {
+	static const s_ini_item* find_key(const std::vector<s_ini_item>& body, std::string_view key, bool non_null = false) {
 		for (const auto& item : body) {
-			if (item.m_branches.empty() && item.m_key == key)
+			const bool matches = item.m_key == key || (key == "ib" && item.m_key == "pre ib");
+			if (item.m_branches.empty() && matches && (!non_null || lower_case(item.m_value) != "null"))
 				return &item;
 			for (const auto& branch : item.m_branches)
-				if (const auto* const found = find_key(branch.m_body, key))
+				if (const auto* const found = find_key(branch.m_body, key, non_null))
 					return found;
 		}
 		return nullptr;
@@ -89,7 +90,7 @@ namespace rt_meshtool {
 			find_lists(m_ini, section.m_body, called);
 			for (const auto* const each : called)
 				callers[each].push_back(&section);
-			if (find_key(section.m_body, key) && result.insert(&section).second)
+			if (find_key(section.m_body, key, key == "ib") && result.insert(&section).second)
 				open.push_back(&section);
 		}
 		while (!open.empty()) {
@@ -102,9 +103,9 @@ namespace rt_meshtool {
 		return result;
 	}
 
-	// also in the lists that the body runs
+	// also in the lists that the body runs. ib = null hides a part, it does not bring triangles
 	bool c_mesh_reader::sets(const std::vector<s_ini_item>& body, std::string_view key) {
-		if (find_key(body, key))
+		if (find_key(body, key, key == "ib"))
 			return true;
 		const auto& lists = lists_that_set(key);
 		if (lists.empty())
@@ -139,6 +140,84 @@ namespace rt_meshtool {
 		return true;
 	}
 
+	static std::string_view component_word(std::string_view stem) {
+		const auto at = stem.find_last_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+		if (at == stem.npos || stem.size() - at < 3 || !std::ranges::all_of(stem.substr(at + 1), [](char c) { return c >= 'a' && c <= 'z'; }))
+			return {};
+		return stem.substr(at);
+	}
+
+	bool c_mesh_reader::find_implicit_parts(std::string_view start, s_component& component) {
+		// without an IB section the hash alone would also pick up other overrides of the game's mesh
+		for (const auto& part : m_ini.m_sections) {
+			if (part.m_name.size() != start.size() + 1)
+				continue;
+			const auto name = lower_case(part.m_name);
+			if (name.starts_with(start) && name.back() >= 'a' && name.back() <= 'z' && find_key(part.m_body, "match_first_index"))
+				component.m_parts.push_back(&part);
+		}
+		if (!std::ranges::any_of(component.m_parts, [&](const s_ini_section* part) { return sets(part->m_body, "ib"); })) {
+			component.m_parts.clear();
+			return true;
+		}
+
+		const auto fixed_range = [&](const s_ini_section* part) {
+			for (const std::string_view key : { "hash", "match_first_index" }) {
+				if (std::ranges::count(part->m_body, key, &s_ini_item::m_key) != 1)
+					return refuse(part->m_line, "[" + part->m_name + "] needs one unconditional " + std::string(key));
+				for (const auto& item : part->m_body)
+					for (const auto& branch : item.m_branches)
+						if (const auto* const nested = find_key(branch.m_body, key))
+							return refuse(nested->m_line, "the part's " + std::string(key) + " cannot change with an option");
+			}
+			return true;
+		};
+		auto& common = component.m_mesh.m_hashes.m_index;
+		for (const auto* const part : component.m_parts) {
+			std::optional<uint32_t> hash;
+			uint32_t first = 0;
+			if (!find_hash(*part, hash) || !find_first_index(*part, first) || !fixed_range(part))
+				return false;
+			if (common && common != hash)
+				return refuse(part->m_line, "[" + part->m_name + "] names a different index buffer than the other parts of " + component.m_mesh.m_name);
+			common = hash;
+			component.m_mesh.m_first_indices.push_back(first);
+		}
+
+		// an auxiliary override may cut the original Body, for example, but cannot establish the mesh or its hash
+		const auto word = component_word(component.m_mesh.m_name);
+		if (word.empty() || component.m_mesh.m_name.size() + override_word.size() != start.size())
+			return true;
+		const auto hash = lower_case(find_key(component.m_parts.front()->m_body, "hash")->m_value);
+		if (hash.size() != 8)
+			return true;
+		std::set<uint32_t> claimed(component.m_mesh.m_first_indices.begin(), component.m_mesh.m_first_indices.end());
+		for (const auto& part : m_ini.m_sections) {
+			const std::string_view name = part.m_name;
+			if (name.size() <= override_word.size() + word.size() || name.back() < 'A' || name.back() > 'Z')
+				continue;
+			const auto stem = name.substr(override_word.size(), name.size() - override_word.size() - 1);
+			if (component_word(stem) != word || lower_case(name.substr(0, override_word.size())) != override_word)
+				continue;
+			const auto prefix = lower_case(name.substr(0, name.size() - 1));
+			if (prefix == start || m_ini.find(prefix + "position") || m_ini.find(prefix + "ib"))
+				continue;
+			const auto* const buffer = find_key(part.m_body, "hash");
+			const auto* const match = find_key(part.m_body, "match_first_index");
+			if (!buffer || !match || lower_case(buffer->m_value) != hash || !find_key(part.m_body, "handling") || !find_key(part.m_body, "drawindexed"))
+				continue;
+			if (find_key(part.m_body, "ib") || sets(part.m_body, "ib"))
+				continue;
+			uint32_t first = 0;
+			if (!fixed_range(&part) || !find_first_index(part, first))
+				return false;
+			if (!claimed.insert(first).second)
+				return refuse(part.m_line, "another part already names this range of " + component.m_mesh.m_name);
+			component.m_auxiliary.push_back(&part);
+		}
+		return true;
+	}
+
 	bool c_mesh_reader::find_components(std::vector<s_component>& components) {
 		for (const auto& section : m_ini.m_sections) {
 			const auto lower = lower_case(section.m_name);
@@ -162,25 +241,30 @@ namespace rt_meshtool {
 			if (!find_hash(section, hashes.m_position) || !find_hash(*component.m_blend, hashes.m_blend) || !find_hash(*component.m_texcoord, hashes.m_texcoord))
 				return false;
 			if (!component.m_index) {
-				components.push_back(std::move(component));
-				continue;
-			}
-			if (!find_hash(*component.m_index, hashes.m_index))
-				return false;
-			for (const auto& part : m_ini.m_sections) {
-				if (&part == component.m_index || !lower_case(part.m_name).starts_with(override_word) || !find_key(part.m_body, "hash"))
-					continue;
-				const auto text = lower_case(find_key(part.m_body, "hash")->m_value);
-				if (text != lower_case(find_key(component.m_index->m_body, "hash")->m_value))
-					continue;
-				uint32_t first = 0;
-				if (!find_first_index(part, first))
+				if (!find_implicit_parts(start, component))
 					return false;
-				component.m_parts.push_back(&part);
-				component.m_mesh.m_first_indices.push_back(first);
+			} else {
+				if (!find_hash(*component.m_index, hashes.m_index))
+					return false;
+				for (const auto& part : m_ini.m_sections) {
+					if (&part == component.m_index || !lower_case(part.m_name).starts_with(override_word) || !find_key(part.m_body, "hash"))
+						continue;
+					const auto text = lower_case(find_key(part.m_body, "hash")->m_value);
+					if (text != lower_case(find_key(component.m_index->m_body, "hash")->m_value))
+						continue;
+					uint32_t first = 0;
+					if (!find_first_index(part, first))
+						return false;
+					component.m_parts.push_back(&part);
+					component.m_mesh.m_first_indices.push_back(first);
+				}
+				if (component.m_parts.empty())
+					return refuse(component.m_index->m_line, component.m_mesh.m_name + " draws nothing");
 			}
-			if (component.m_parts.empty())
-				return refuse(component.m_index->m_line, component.m_mesh.m_name + " draws nothing");
+			if (hashes.m_index && std::ranges::any_of(components, [&](const s_component& each) {
+				return (!component.m_index || !each.m_index) && each.m_mesh.m_hashes.m_index == hashes.m_index;
+			}))
+				return refuse(component.m_parts.front()->m_line, "the same index buffer belongs to two meshes");
 			auto& firsts = component.m_mesh.m_first_indices;
 			std::ranges::sort(firsts);
 			firsts.erase(std::unique(firsts.begin(), firsts.end()), firsts.end());
@@ -190,9 +274,8 @@ namespace rt_meshtool {
 		for (const auto& section : m_ini.m_sections) {
 			if (!lower_case(section.m_name).starts_with(override_word) || !sets(section.m_body, "ib"))
 				continue;
-			const auto* const item = find_key(section.m_body, "ib");
 			const bool known = std::ranges::any_of(components, [&](const s_component& each) { return each.m_index == &section || std::ranges::find(each.m_parts, &section) != each.m_parts.end(); });
-			if (!known && !(item && lower_case(item->m_value) == "null"))
+			if (!known)
 				return refuse(section.m_line, "[" + section.m_name + "] replaces triangles, but no section replaces the positions that belong to them");
 		}
 		return !components.empty() || refuse(0, "no section replaces the positions of a mesh");
@@ -244,21 +327,170 @@ namespace rt_meshtool {
 		return content;
 	}
 
+	texture_files c_mesh_reader::s_state::textures() const {
+		texture_files files;
+		std::array<uint64_t, static_cast<size_t>(texture_kind::count)> latest{};
+		for (const auto& [slot, binding] : m_slots) {
+			const auto i = static_cast<size_t>(binding.m_kind);
+			if (i < latest.size() && binding.m_step > latest[i]) {
+				latest[i] = binding.m_step;
+				files[i] = binding.m_file;
+			}
+		}
+		return files;
+	}
+
+	static bool is_texture_slot(std::string_view key) {
+		if (!key.starts_with("ps-t") || key.size() < 5 || key.size() > 7 || (key[4] == '0' && key.size() > 5))
+			return false;
+		const auto slot = whole_number_in(key.substr(4));
+		return slot && *slot < 128 && std::ranges::all_of(key.substr(4), [](char digit) { return digit >= '0' && digit <= '9'; });
+	}
+
+	static bool tests_texture_slots(std::string_view text) {
+		for (;;) {
+			const size_t end = text.find("||");
+			const auto test = text.substr(0, end);
+			const size_t op = test.find_first_of("=!");
+			if (op == test.npos || test.substr(op + 1, 1) != "=" || !is_texture_slot(trimmed(test.substr(0, op))) || !number_in(test.substr(op + 2)))
+				return false;
+			if (end == text.npos)
+				return true;
+			text.remove_prefix(end + 2);
+		}
+	}
+
+	static texture_kind filter_role(std::string_view name) {
+		if (name.ends_with("diffuse"))
+			return texture_kind::diffuse;
+		if (name.ends_with("light") || name.ends_with("lightmap"))
+			return texture_kind::light_map;
+		if (name.ends_with("normal") || name.ends_with("normalmap"))
+			return texture_kind::normal_map;
+		if (name.ends_with("material") || name.ends_with("materialmap"))
+			return texture_kind::material_map;
+		return texture_kind::count;
+	}
+
+	// the fallback may bind the same resource in a different slot. only a direct, same-slot match identifies it
+	static std::map<const s_ini_item*, texture_kind> filter_roles(const s_ini& ini) {
+		std::map<double, texture_kind> tags;
+		for (const auto& section : ini.m_sections) {
+			const auto name = lower_case(section.m_name);
+			if (!name.starts_with(override_word))
+				continue;
+			const auto role = std::ranges::count(section.m_body, std::string_view("filter_index"), &s_ini_item::m_key) == 1 ? filter_role(name) : texture_kind::count;
+			for (const auto& item : section.m_body) {
+				if (item.m_key != "filter_index")
+					continue;
+				if (const auto tag = number_in(item.m_value))
+					if (const auto [where, unique] = tags.emplace(*tag, role); !unique)
+						where->second = texture_kind::count;
+			}
+		}
+		if (tags.empty())
+			return {};
+
+		std::map<const s_ini_item*, texture_kind> result;
+		size_t steps = 0;
+		for (const auto& section : ini.m_sections) {
+			const auto name = lower_case(section.m_name);
+			if (!name.starts_with("commandlist") && !name.starts_with(override_word))
+				continue;
+			std::map<const s_ini_section*, texture_kind> roles;
+			std::vector<std::pair<const s_ini_item*, const s_ini_section*>> assignments;
+			const auto collect = [&](const auto& self, const s_ini_item& item) -> bool {
+				bool filter = true;
+				for (const auto& branch : item.m_branches) {
+					if (++steps > most_steps)
+						return false;
+					const auto test = branch.m_condition ? lower_case(*branch.m_condition) : std::string();
+					const size_t equal = test.find("==");
+					const auto slot = trimmed(std::string_view(test).substr(0, equal));
+					const auto tag = equal != test.npos && is_texture_slot(slot) ? number_in(std::string_view(test).substr(equal + 2)) : std::nullopt;
+					if (branch.m_condition && (contains(test, "!=") || !tests_texture_slots(test)))
+						filter = false;
+					for (const auto& command : branch.m_body) {
+						if (++steps > most_steps || !self(self, command))
+							return false;
+						const bool match = tag && command.m_key == slot;
+						const bool fallback = !branch.m_condition && filter && is_texture_slot(command.m_key);
+						if (!match && !fallback)
+							continue;
+						const auto* const resource = ini.find(lower_case(command.m_value));
+						if (!resource)
+							continue;
+						assignments.emplace_back(&command, resource);
+						if (match) {
+							const auto found = tags.find(*tag);
+							const auto role = found == tags.end() ? texture_kind::count : found->second;
+							if (const auto [where, added] = roles.emplace(resource, role); !added && where->second != role)
+								where->second = texture_kind::count;
+						}
+					}
+				}
+				return true;
+			};
+			for (const auto& item : section.m_body)
+				if (!collect(collect, item))
+					return {};
+			for (const auto& [item, resource] : assignments)
+				if (const auto role = roles.find(resource); role != roles.end() && role->second != texture_kind::count)
+					result.emplace(item, role->second);
+		}
+		return result;
+	}
+
 	bool c_mesh_reader::set_texture(const s_ini_item& item, std::string_view slot, s_state& state) {
-		if (lower_case(item.m_value) == "null")
+		const auto value = lower_case(item.m_value);
+		const bool pixel = slot.starts_with("ps-t");
+		if (value == "null") {
+			state.m_slots.erase(slot);
 			return true;
+		}
+		if (state.m_slots.size() >= 132 && !state.m_slots.contains(slot)) // 128 shader slots and four loader textures
+			return refuse(item.m_line, "it sets too many texture slots");
+		if (pixel) {
+			const auto saved = state.m_saved.find(m_ini.find(value));
+			if (saved != state.m_saved.end()) {
+				state.m_slots[slot] = saved->second;
+				return true;
+			}
+		}
 		s_resource resource;
 		if (!find_resource(item.m_value, item.m_line, resource))
 			return false;
-		std::optional<texture_kind> kind;
-		if (!slot.starts_with("ps-t"))
-			kind = kind_in(slot);
+		const auto name = lower_case(mod_files::shown(resource.m_file.filename()));
+		auto kind = pixel ? kind_in(name) : kind_in(slot);
+		if (!kind && name.ends_with("light.dds"))
+			kind = texture_kind::light_map;
+		if (!kind && name.ends_with("normal.dds"))
+			kind = texture_kind::normal_map;
 		if (!kind)
-			kind = kind_in(lower_case(mod_files::shown(resource.m_file.filename())));
-		if (!kind)
-			kind = kind_in(lower_case(item.m_value));
-		if (kind) // others are shadow ramps and the like, which the game keeps
-			state.m_textures[static_cast<size_t>(*kind)] = resource.m_file;
+			kind = kind_in(value);
+		if (pixel && !kind) {
+			if (!m_filter_roles)
+				m_filter_roles = filter_roles(m_ini);
+			if (const auto role = m_filter_roles->find(&item); role != m_filter_roles->end())
+				kind = role->second;
+		}
+		if (kind)
+			state.m_slots[slot] = { *kind, resource.m_file, m_steps };
+		else // shadow ramps and the like, which the game keeps
+			state.m_slots.erase(slot);
+		return true;
+	}
+
+	// an unknown shader input must never decide whether to draw or which vertices to use
+	static bool is_texture_filter(const s_ini_item& item) {
+		if (item.m_branches.empty())
+			return is_texture_slot(item.m_key);
+		for (const auto& branch : item.m_branches) {
+			if (branch.m_condition && !tests_texture_slots(lower_case(*branch.m_condition)))
+				return false;
+			if (!std::ranges::all_of(branch.m_body, is_texture_filter))
+				return false;
+		}
 		return true;
 	}
 
@@ -271,8 +503,13 @@ namespace rt_meshtool {
 			if (branch.m_condition && !done && on) {
 				std::string error;
 				const auto result = evaluate(*branch.m_condition, m_variables, error);
-				if (!result)
-					return refuse(branch.m_line, std::move(error));
+				if (!result) {
+					if (!m_unknown_filters.contains(item.m_line) && !is_texture_filter(item))
+						return refuse(branch.m_line, std::move(error));
+					const auto& last = item.m_branches.back();
+					m_unknown_filters.emplace(item.m_line, !last.m_condition);
+					return last.m_condition || run(last.m_body, state, condition, true, depth);
+				}
 				value = *result;
 			}
 			const bool taken = on && !done && value != 0.;
@@ -328,12 +565,35 @@ namespace rt_meshtool {
 			state.m_skips = true;
 			return true;
 		}
+		if (key == "ib" && value.empty())
+			return refuse(item.m_line, "it names no index buffer");
 		if (key == "vb0" || key == "vb1" || key == "ib" || key == "draw") {
 			(key == "vb0" ? state.m_positions : key == "vb1" ? state.m_blends : key == "ib" ? state.m_indices : state.m_draw) = s_place{ item.m_value, item.m_line };
 			return true;
 		}
 		constexpr std::string_view loader = "resource\\gimi\\";
-		const bool slot = key.starts_with("ps-t") && whole_number_in(key.substr(4));
+		const bool slot = is_texture_slot(key);
+		if (key.starts_with("ps-t") && !slot)
+			return refuse(item.m_line, "cannot read the texture slot '" + shortened(key) + "'");
+		if (key.starts_with("resource") && (value.starts_with("ref ps-t") || value == "null")) {
+			const auto* const target = m_ini.find(key);
+			if (target && target->m_body.empty()) {
+				if (value == "null") {
+					state.m_saved.erase(target);
+					return true;
+				}
+				const auto from = std::string_view(value).substr(4);
+				if (!is_texture_slot(from))
+					return refuse(item.m_line, "cannot save the texture slot '" + shortened(from) + "'");
+				if (state.m_saved.size() >= 128 && !state.m_saved.contains(target))
+					return refuse(item.m_line, "it saves too many texture slots");
+				const auto binding = state.m_slots.find(from);
+				state.m_saved[target] = binding == state.m_slots.end() ? s_binding{} : binding->second;
+				return true;
+			}
+			if (value.starts_with("ref ps-t"))
+				return refuse(item.m_line, "no empty resource named '" + shortened(key) + "' for this texture slot");
+		}
 		if (slot || (key.starts_with(loader) && kind_in(key)))
 			return set_texture(item, slot ? key : key.substr(loader.size()), state);
 		if (key == "run" && is_loader_list(value))
@@ -362,7 +622,8 @@ namespace rt_meshtool {
 			}
 			if (m_draws.size() >= most_draws)
 				return refuse(item.m_line, "it draws too many pieces");
-			m_draws.push_back({ state, condition, std::move(range), item.m_line, on });
+			m_draws.push_back({ state.m_indices, state.textures(), condition, std::move(range), item.m_line, on,
+				state.m_skips && item.m_key == "drawindexed" && depth == 0 });
 			return true;
 		}
 		// what changes the shape cannot be left out. the rest sets shaders, effects and the like, which a converted model has not
@@ -495,11 +756,24 @@ namespace rt_meshtool {
 		return check_vertices(component, mesh);
 	}
 
+	static bool index_range(std::string_view rest, uint64_t& count, uint64_t& start, uint64_t& base) {
+		std::array<uint64_t*, 3> numbers{ &count, &start, &base };
+		for (size_t i = 0; i < 3; ++i) {
+			const size_t comma = rest.find(',');
+			const auto value = whole_number_in(rest.substr(0, comma));
+			if (!value || (i < 2) == (comma == rest.npos))
+				return false;
+			*numbers[i] = *value;
+			rest.remove_prefix(comma == rest.npos ? rest.size() : comma + 1);
+		}
+		return true;
+	}
+
 	bool c_mesh_reader::read_indices(const s_draw& draw, uint32_t vertices, std::vector<uint32_t>& indices) {
-		if (!draw.m_state.m_indices || lower_case(draw.m_state.m_indices->m_value) == "null")
+		if (!draw.m_indices || lower_case(draw.m_indices->m_value) == "null")
 			return refuse(draw.m_line, "it draws the game's own triangles with the vertices of the mod");
 		s_resource resource;
-		if (!find_resource(draw.m_state.m_indices->m_value, draw.m_state.m_indices->m_line, resource))
+		if (!find_resource(draw.m_indices->m_value, draw.m_indices->m_line, resource))
 			return false;
 		auto file = m_index_files.find(resource.m_file);
 		if (file == m_index_files.end()) {
@@ -521,18 +795,8 @@ namespace rt_meshtool {
 		const auto& all = file->second;
 
 		uint64_t count = all.size(), start = 0, base = 0;
-		if (lower_case(trimmed(draw.m_range)) != "auto") {
-			std::array<uint64_t*, 3> numbers{ &count, &start, &base };
-			std::string_view rest = draw.m_range;
-			for (size_t i = 0; i < 3; ++i) {
-				const size_t comma = rest.find(',');
-				const auto value = whole_number_in(rest.substr(0, comma));
-				if (!value || (i < 2) == (comma == rest.npos))
-					return refuse(draw.m_line, "cannot read what is drawn in '" + shortened(draw.m_range) + "'");
-				*numbers[i] = *value;
-				rest.remove_prefix(comma == rest.npos ? rest.size() : comma + 1);
-			}
-		}
+		if (lower_case(trimmed(draw.m_range)) != "auto" && !index_range(draw.m_range, count, start, base))
+			return refuse(draw.m_line, "cannot read what is drawn in '" + shortened(draw.m_range) + "'");
 		// the game reads zeros behind the end, which makes triangles without a surface
 		if (start + count > all.size() || count % 3) {
 			const uint64_t kept = start < all.size() ? (std::min)(count, all.size() - start) / 3 * 3 : 0;
@@ -567,7 +831,32 @@ namespace rt_meshtool {
 		return text;
 	}
 
-	bool c_mesh_reader::read_parts(const s_ini_section& section, bool rest_is_hidden, s_mod_mesh& mesh) {
+	bool c_mesh_reader::read_game_slices(const s_ini_section& section, const s_state& state, const s_mod_part& base, s_mod_mesh& mesh) {
+		const bool mixed = state.m_indices || state.m_positions || state.m_blends || state.m_draw || find_key(section.m_body, "ib") || sets(section.m_body, "ib") ||
+			find_key(section.m_body, "match_index_count") || find_key(section.m_body, "match_vertex_count");
+		const size_t before = mesh.m_parts.size();
+		for (const auto& draw : m_draws) {
+			if (!draw.m_on)
+				continue;
+			uint64_t count = 0, first = 0, vertex = 0;
+			if (mixed || !draw.m_skipped_draw || draw.m_indices || !index_range(draw.m_range, count, first, vertex) || vertex ||
+				!count || count % 3 || first < base.m_first_index || (first - base.m_first_index) % 3 || first + count > 0xffffffff)
+				return refuse(draw.m_line, "it must skip the original draw and use whole triangles of that range with base vertex zero");
+			if ((m_index_count += count) > most_indices)
+				return refuse(draw.m_line, "it draws too many triangles");
+			if (mesh.m_parts.size() == before || mesh.m_parts.back().m_condition != draw.m_condition || mesh.m_parts.back().m_textures != draw.m_textures) {
+				auto& piece = mesh.m_parts.emplace_back(base);
+				piece.m_textures = draw.m_textures;
+				piece.m_condition = draw.m_condition;
+				if (!draw.m_condition.empty())
+					piece.m_name += "." + piece_name(draw.m_condition);
+			}
+			mesh.m_parts.back().m_game_slices.push_back({ static_cast<uint32_t>(first), static_cast<uint32_t>(count) });
+		}
+		return true;
+	}
+
+	bool c_mesh_reader::read_parts(const s_ini_section& section, bool rest_is_hidden, s_mod_mesh& mesh, bool auxiliary) {
 		s_state state;
 		m_draws.clear();
 		if (!run(section.m_body, state, {}, true, 0))
@@ -576,12 +865,29 @@ namespace rt_meshtool {
 		base.m_name = shortened(std::string_view(section.m_name).substr(override_word.size()));
 		if (!find_first_index(section, base.m_first_index))
 			return false;
-		base.m_textures = state.m_textures;
+		base.m_textures = state.textures();
 
 		const bool hides = state.m_indices && lower_case(state.m_indices->m_value) == "null";
 		if (m_draws.empty() && state.m_indices && !hides && !state.m_skips)
-			m_draws.push_back({ state, {}, "auto", state.m_indices->m_line, true });
-		const bool any_on = std::ranges::any_of(m_draws, &s_draw::m_on);
+			m_draws.push_back({ state.m_indices, state.textures(), {}, "auto", state.m_indices->m_line, true });
+		const auto first_on = std::ranges::find_if(m_draws, &s_draw::m_on);
+		const bool any_on = first_on != m_draws.end();
+		if (auxiliary && !any_on)
+			return true;
+		if (mesh.m_keep_unmatched) {
+			if (!state.m_indices && state.m_draw)
+				return refuse(state.m_draw->m_line, "it draws without an index buffer");
+			if (auxiliary || std::ranges::any_of(m_draws, [](const s_draw& draw) { return draw.m_on && !draw.m_indices; }))
+				return read_game_slices(section, state, base, mesh);
+			if (!any_on && !hides && !state.m_skips) {
+				if (state.m_indices)
+					return refuse(state.m_indices->m_line, "it binds an index buffer but does not skip the original draw");
+				return true; // no override with these options, keep the original range
+			}
+		}
+		const bool switches = std::any_of(first_on, m_draws.end(), [&](const s_draw& draw) {
+			return draw.m_on && draw.m_textures != first_on->m_textures;
+		});
 		if (!any_on && !hides && !state.m_skips && !rest_is_hidden && m_draws.empty())
 			return refuse(section.m_line, "[" + section.m_name + "] keeps the game's triangles, but the mod replaces their vertices");
 
@@ -601,8 +907,10 @@ namespace rt_meshtool {
 				m_problem = kept;
 				continue;
 			}
-			const auto same = std::ranges::find_if(pieces, [&](const s_mod_part& each) {
-				return each.m_condition == draw.m_condition && each.m_drawn == draw.m_on && each.m_textures == draw.m_state.m_textures && (any_on || &each != &pieces[0]);
+			// a later draw with the first material must not jump over a different one
+			const auto begin = switches && !pieces.empty() ? pieces.end() - 1 : pieces.begin();
+			const auto same = std::find_if(begin, pieces.end(), [&](const s_mod_part& each) {
+				return each.m_condition == draw.m_condition && each.m_drawn == draw.m_on && each.m_textures == draw.m_textures && (any_on || &each != &pieces[0]);
 			});
 			if (same != pieces.end()) {
 				same->m_indices.insert(same->m_indices.end(), indices.begin(), indices.end());
@@ -616,12 +924,12 @@ namespace rt_meshtool {
 			else
 				plain = pieces.size();
 			piece.m_indices = std::move(indices);
-			piece.m_textures = draw.m_state.m_textures;
+			piece.m_textures = draw.m_textures;
 			piece.m_condition = draw.m_condition;
 			piece.m_drawn = draw.m_on;
 			pieces.push_back(std::move(piece));
 		}
-		if (plain) // what is always drawn comes first
+		if (plain && !switches) // what is always drawn comes first
 			std::rotate(pieces.begin(), pieces.begin() + static_cast<ptrdiff_t>(*plain), pieces.begin() + static_cast<ptrdiff_t>(*plain) + 1);
 		mesh.m_parts.insert(mesh.m_parts.end(), std::make_move_iterator(pieces.begin()), std::make_move_iterator(pieces.end()));
 		return true;
@@ -725,6 +1033,28 @@ namespace rt_meshtool {
 		return given == ~size_t{ 0 } ? std::nullopt : std::optional(given);
 	}
 
+	bool c_mesh_reader::bypasses_meshes() {
+		std::vector<s_component> components;
+		if (!find_components(components))
+			return false;
+
+		const auto inactive = [&](const s_ini_section* section) {
+			s_state state;
+			m_draws.clear();
+			return run(section->m_body, state, {}, true, 0) && !state.m_positions && !state.m_blends && !state.m_indices &&
+				!state.m_draw && !state.m_skips && std::ranges::none_of(m_draws, &s_draw::m_on);
+		};
+		// keep the same order as read: a position section may set variables for another mesh
+		for (const auto& component : components)
+			if (!inactive(component.m_position))
+				return false;
+		for (const auto& component : components)
+			if (!inactive(component.m_blend) || !inactive(component.m_texcoord) || (component.m_index && !inactive(component.m_index)) ||
+				!std::ranges::all_of(component.m_parts, inactive) || !std::ranges::all_of(component.m_auxiliary, inactive))
+				return false;
+		return true;
+	}
+
 	bool c_mesh_reader::read(std::stop_token cancel, std::vector<s_mod_mesh>& meshes, std::vector<s_problem>& warnings) {
 		std::vector<s_component> components;
 		if (!find_components(components))
@@ -745,17 +1075,20 @@ namespace rt_meshtool {
 			mesh.m_hashes = component.m_mesh.m_hashes;
 			if (!read_vertices(component, positions[i], mesh))
 				return false;
-			if (!component.m_index) {
+			if (!mesh.m_hashes.m_index) {
 				mesh.m_game_triangles = true;
 				meshes.push_back(std::move(mesh));
 				continue;
 			}
 
-			s_state index;
-			m_draws.clear();
-			if (!run(component.m_index->m_body, index, {}, true, 0))
-				return false;
-			mesh.m_hides_rest = index.m_skips && m_draws.empty();
+			mesh.m_keep_unmatched = !component.m_index;
+			if (component.m_index) {
+				s_state index;
+				m_draws.clear();
+				if (!run(component.m_index->m_body, index, {}, true, 0))
+					return false;
+				mesh.m_hides_rest = index.m_skips && m_draws.empty();
+			}
 			for (const auto* const part : component.m_parts) {
 				const size_t known = mesh.m_parts.size();
 				if (cancel.stop_requested() || !read_parts(*part, mesh.m_hides_rest, mesh))
@@ -766,16 +1099,33 @@ namespace rt_meshtool {
 				if (bare != mesh.m_parts.end())
 					warnings.push_back({ problem_kind::not_supported, mod_files::shown(m_file), part->m_line, bare->m_name + " brings no diffuse texture, the one of the game stays", false });
 			}
+			for (const auto* const part : component.m_auxiliary) {
+				// effects in a different family must not set variables for the other mesh sections
+				if ((m_steps += m_variables.size()) > most_steps)
+					return refuse(part->m_line, "it runs too many commands");
+				auto saved = m_variables;
+				const bool switched = m_buffers_switch;
+				if (cancel.stop_requested() || !read_parts(*part, false, mesh, true))
+					return false;
+				m_buffers_switch = switched;
+				m_variables = std::move(saved);
+			}
 			std::ranges::stable_sort(mesh.m_parts, {}, &s_mod_part::m_first_index);
-			if (const auto given = repair_vertices(mesh); !given)
-				return refuse(component.m_position->m_line, mesh.m_name + ": some vertices hang on no bone, and no vertex near them does", problem_kind::file_damaged);
-			else if (*given)
-				warnings.push_back({ problem_kind::file_damaged, mod_files::shown(m_file), component.m_blend->m_line,
-					mesh.m_name + ": " + std::to_string(*given) + " vertices hang on no bone, they move with the nearest one now", false });
+			if (!mesh.m_keep_unmatched) { // otherwise repair after adding the game's triangles
+				if (const auto given = repair_vertices(mesh); !given)
+					return refuse(component.m_position->m_line, mesh.m_name + ": some vertices hang on no bone, and no vertex near them does", problem_kind::file_damaged);
+				else if (*given)
+					warnings.push_back({ problem_kind::file_damaged, mod_files::shown(m_file), component.m_blend->m_line,
+						mesh.m_name + ": " + std::to_string(*given) + " vertices hang on no bone, they move with the nearest one now", false });
+			}
 			m_index_files.clear();
 			meshes.push_back(std::move(mesh));
 		}
 		const auto subject = mod_files::shown(m_file);
+		for (const auto& [line, fallback] : m_unknown_filters) {
+			const auto detail = fallback ? "the textures from else are used" : "the previous textures stay";
+			warnings.push_back({ problem_kind::not_supported, subject, line, std::string("the pixel shader's texture filters are not known offline, ") + detail, false });
+		}
 		for (const auto& each : m_left_out)
 			warnings.push_back({ problem_kind::not_supported, subject, each.m_line, "'" + each.m_command + "' is left out, it does not change the shape", false });
 		for (const uint32_t line : m_cut_draws)

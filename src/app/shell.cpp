@@ -32,9 +32,11 @@ std::filesystem::path browse_folder(HWND owner, const wchar_t* title) {
 	return browse(owner, title, FOS_PICKFOLDERS, nullptr);
 }
 
-std::filesystem::path browse_zip(HWND owner, const wchar_t* title) {
-	static constexpr COMDLG_FILTERSPEC filter{ L"Zip files", L"*.zip" };
-	return browse(owner, title, FOS_FILEMUSTEXIST, &filter);
+std::filesystem::path browse_mod_file(HWND owner, bool silver_palace) {
+	static constexpr COMDLG_FILTERSPEC zip{ L"Zip files", L"*.zip" };
+	static constexpr COMDLG_FILTERSPEC assets{ L"Silver Palace packages, geometry and archives", L"*.uasset;*.glb;*.fbx;*.zip" };
+	return silver_palace ? browse(owner, L"Choose a cooked Zen package, GLB, FBX or ZIP", FOS_FILEMUSTEXIST, &assets)
+		: browse(owner, L"Choose the .zip of the mod", FOS_FILEMUSTEXIST, &zip);
 }
 
 std::vector<std::filesystem::path> dropped_paths(HDROP drop) {

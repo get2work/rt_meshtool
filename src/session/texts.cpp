@@ -22,18 +22,32 @@ namespace rt_meshtool {
 		return {};
 	}
 
-	s_message game_message(game_state state, std::string_view version) {
+	s_message game_message(game_state state, std::string_view version, game_id id) {
+		const bool sp = id == game_id::silver_palace;
 		switch (state) {
 		case game_state::found: return {};
-		case game_state::not_found: return warning("Genshin was not found. Choose the folder that contains GenshinImpact.exe.");
-		case game_state::wrong_folder: return warning("GenshinImpact.exe is not in this folder.");
-		case game_state::unreadable: return warning("Genshin's files could not be read. Let the launcher finish its update, then try again.");
+		case game_state::not_found:
+			return sp
+				? warning("Silver Palace was not found. Choose the install root that contains Binaries\\Win64.")
+				: warning("Genshin was not found. Choose the folder that contains GenshinImpact.exe.");
+		case game_state::wrong_folder:
+			return sp
+				? warning("SilverPalaceClient-Win64-Shipping.exe is not in this folder.")
+				: warning("GenshinImpact.exe is not in this folder.");
+		case game_state::unreadable:
+			return warning((sp ? std::string("Silver Palace") : std::string("Genshin")) +
+				"'s files could not be read. Let the launcher finish its update, then try again.");
 		case game_state::unknown_version: {
 			const auto known = version.substr(0, version.find('.', version.find('.') + 1)); // people say 7.3, not 7.3.0
-			return warning("This app does not know Genshin " + std::string(known) + " yet. Get the newest version of the app.");
+			const auto title = sp ? "Silver Palace " : "Genshin ";
+			return warning("This app does not know " + std::string(title) + std::string(known) + " yet. Get the newest version of the app.");
 		}
 		}
 		return {};
+	}
+
+	s_message game_message(game_state state, std::string_view version) {
+		return game_message(state, version, game_id::genshin);
 	}
 
 	std::string stage_text(convert_stage stage) {

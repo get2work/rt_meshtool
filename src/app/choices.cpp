@@ -36,11 +36,66 @@ void c_page::draw_choices() {
 	const bool previews = m_previews && m_previews->available();
 
 	const bool active = interactive() && !m_covered;
+	const auto* outfits = silver_palace() && count && found.m_variants[0].m_options.size() > 1 ? &found.m_variants[0].m_options : nullptr;
+	if (outfits && static_cast<size_t>(options[0]) >= outfits->size())
+		options[0] = 0;
 	if (const auto row = m_ui->row("character", { s_ui_track::fixed(name_width), s_ui_track::flex(), s_ui_track::content(), s_ui_track::flex() })) {
 		name_cell("Character");
-		m_widgets->label(found.m_character);
+		m_widgets->label(silver_palace() && found.m_character.empty() ? "Unknown" : found.m_character);
 		name_cell("Outfit");
-		m_widgets->label(found.m_outfit);
+		if (outfits) {
+			if (m_widgets->choice("outfit", options[0], *outfits) && !m_split)
+				m_turn_after = 0.f; // the stacked layout already drew the preview
+		} else {
+			m_widgets->label(silver_palace() && found.m_outfit.empty() ? "Unknown" : found.m_outfit);
+		}
+	}
+	if (silver_palace()) {
+		if (const auto row = m_ui->row("name", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+			name_cell("Name");
+			m_widgets->label(m_form->m_name, { .m_wrap = true });
+		}
+		const auto& outfit = outfits ? (*outfits)[static_cast<size_t>(options[0])] : found.m_outfit;
+		const s_inspected_part* single = nullptr;
+		size_t total = 0, matched = 0, compatible = 0, mismatched = 0;
+		for (const auto& part : found.m_parts) {
+			if (outfits && part.m_outfit != outfit)
+				continue;
+			single = &part;
+			++total;
+			matched += part.m_matched;
+			compatible += part.m_rig == rig_match::compatible;
+			mismatched += part.m_rig == rig_match::incompatible;
+		}
+		if (!single)
+			return;
+		if (total == 1) {
+			const auto& part = *single;
+			if (const auto row = m_ui->row("slot", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+				name_cell("Slot");
+				m_widgets->label(part.m_name.empty() || part.m_name == "source" ? "Unknown" : part.m_name);
+			}
+			if (const auto row = m_ui->row("details", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+				name_cell("Details");
+				const auto amount = [](size_t n) { return n ? std::to_string(n) : "unknown"; };
+				auto text = "Source bones: " + amount(part.m_bones) + ". Installed bones: " + amount(part.m_target_bones) +
+					". Material slots: " + amount(part.m_material_slots.size()) + ".";
+				if (!part.m_materials.empty())
+					text += " Material references: " + std::to_string(part.m_materials.size()) + ".";
+				m_widgets->label(text, { .m_wrap = true });
+			}
+		}
+		if (const auto row = m_ui->row("parts", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+			name_cell("Mesh names");
+			const auto tally = std::to_string(matched) + " of " + std::to_string(total);
+			message({ message_level::note, matched ? tally + " matched to installed references" : "No installed reference confirmed (" + tally + ")" });
+		}
+		if (const auto row = m_ui->row("rigs", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+			name_cell("Rig hierarchy");
+			message({ mismatched ? message_level::warning : message_level::note, std::to_string(compatible) + " compatible, " +
+				std::to_string(mismatched) + " mismatched, " + std::to_string(total - compatible - mismatched) + " unverified" });
+		}
+		return;
 	}
 	bool hidden = false;
 	if (const auto row = m_ui->row("name", { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
@@ -57,9 +112,27 @@ void c_page::draw_choices() {
 		message({ message_level::note, "Shown as: " + m_form->m_name });
 	}
 
+	const auto has_children = [&](size_t index) {
+		for (size_t child = index + 1; child < count; ++child)
+			if (found.m_variants[child].m_parent_distance == child - index)
+				return true;
+		return false;
+	};
 	const auto id = m_ui->push_id("variants");
 	for (size_t i = 0; i < count; ++i) {
 		const auto& variant = found.m_variants[i];
+		const auto distance = variant.m_parent_distance;
+		if (distance && (distance > i || !variant.applies_to(static_cast<uint32_t>(options[i - distance]))))
+			continue;
+		if (variant.m_name == "Wardrobe" && has_children(i)) {
+			const auto source = m_ui->push_id(m_mod_serial);
+			if (const auto row = m_ui->row(i, { s_ui_track::fixed(name_width), s_ui_track::flex() })) {
+				name_cell(variant.m_name);
+				if (m_widgets->choice("wardrobe", options[i], variant.m_options) && !m_split)
+					m_turn_after = 0.f;
+			}
+			continue;
+		}
 		const int total = static_cast<int>(variant.m_options.size());
 		const auto row = card_row(*m_ui, i, per_line, card);
 		for (int first = 0; first < total; first += per_line) {
@@ -89,8 +162,11 @@ void c_page::draw_choices() {
 				face.m_chosen = options[i] == j;
 				face.m_failed = shown.m_failed;
 				face.m_why = shown.m_text;
-				if (m_widgets->option_card(j, face, card))
+				if (m_widgets->option_card(j, face, card) && !face.m_chosen) {
 					options[i] = j;
+					if (!m_split)
+						m_turn_after = 0.f;
+				}
 			}
 			m_ui->space(0.f);
 		}
@@ -145,30 +221,31 @@ void c_page::draw_viewer() {
 	} else {
 		const auto& rows = m_status->m_models;
 		const auto row = std::find_if(rows.begin(), rows.end(), [&](const auto& each) { return each.m_model.m_folder == m_folder; });
-		if (row == rows.end() || revision(row->m_model) != m_revision || m_folder.empty()) {
+		if (row == rows.end() || revision(row->m_model) != m_revision || m_folder.empty() ||
+			row->m_model.m_manifest.m_game_id != (m_game ? m_game->m_id : game_id::genshin)) {
 			message({ message_level::warning, "This model changed or was removed. Go back to the list and choose a model." });
 		} else {
 			const auto& manifest = row->m_model.m_manifest;
-			const bool embedded = std::any_of(manifest.m_files.begin(), manifest.m_files.end(), [](const auto& file) { return file.m_name == "preview.bin"; });
+			const bool embedded = std::any_of(manifest.m_files.begin(), manifest.m_files.end(), [](const auto& file) { return file.m_name == saved_preview_name; });
 			std::vector<int> options;
 			std::string_view note;
 			if (m_saved && !m_card_only) {
 				if (embedded) {
 					m_saved->begin_frame(m_folder, {}, m_saved_serial, {});
 					m_saved_frame = true;
-				} else if (m_previews && m_previews->available() && m_status->m_mod_state == mod_state::ready &&
-					m_status->m_game >= 0 && static_cast<size_t>(m_status->m_game) < m_status->m_games.size()) {
+				} else if (!silver_palace() && m_game && m_previews && m_previews->available() && m_status->m_mod_state == mod_state::ready) {
 					if (auto matched = linked_options(manifest, m_status->m_inspection)) {
 						options = std::move(*matched);
-						const auto& game = m_status->m_games[static_cast<size_t>(m_status->m_game)];
-						m_saved->begin_frame(m_status->m_mod_folder, game.m_folder, m_mod_serial, m_status->m_mod_keep, m_previews);
+						m_saved->begin_frame(m_status->m_mod_folder, m_game->m_folder, m_mod_serial, m_status->m_mod_keep, m_previews);
 						m_saved_frame = true;
 						note = "Loaded mod with saved choices, not verified. Convert again to save a 3D preview.";
 					}
 				}
 			}
 			const bool live = m_saved_frame && m_saved->available();
-			if (!live)
+			if (!live && silver_palace())
+				note = "No saved 3D preview. Showing the card only.";
+			else if (!live)
 				note = m_card_only || embedded ? "3D preview unavailable. Showing the card only. Convert again to restore rotation." :
 					"Static card. Load the original mod or convert again to enable rotation.";
 			const auto id = m_ui->push_id(m_saved_serial);
@@ -278,9 +355,28 @@ void c_page::draw_preview(s_preview_turn& turn, c_preview_pictures* source, cons
 		}
 	} else if (card) {
 		shown.m_image = m_widgets->card_image(m_folder / "card.png", m_card_hash);
-		shown.m_text = "The card could not be read. Convert this model again.";
+		shown.m_text = silver_palace() ? "The card could not be read." : "The card could not be read. Convert this model again.";
 	} else {
 		shown.m_text = "No preview available.";
 	}
 	m_widgets->picture_plate(item.m_bounds, shown.m_image, live && !shown.m_failed, shown.m_text, zoom, turn.m_offset, dragging);
+	if (silver_palace() && live && shown.m_image && !shown.m_text.empty()) {
+		s_ui_label_desc text;
+		text.m_color = ui_color::status_warning;
+		text.m_align = ui_align::center;
+		text.m_small = true;
+		const float padding = metrics.m_control_padding;
+		const auto& bounds = item.m_bounds;
+		const auto line = s_rectf::from_edges(bounds.m_left + padding, bounds.m_bottom - metrics.m_control,
+			bounds.m_right - padding, bounds.m_bottom - 4.f);
+		if (!line.empty()) {
+			s_rounded_quad_desc strip;
+			strip.m_bounds = line;
+			strip.m_color = ui.color(ui_color::surface_inset);
+			strip.m_radii = metrics.m_radius_control;
+			strip.m_snap = pixel_snap::nearest;
+			renderer.draw_rounded_quad_desc(strip);
+			m_widgets->draw_text(line, shown.m_text, text, item.m_hovered && line.contains(renderer.logical_mouse_position()));
+		}
+	}
 }

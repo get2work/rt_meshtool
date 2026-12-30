@@ -40,10 +40,16 @@ public:
 	void begin_frame(const std::filesystem::path& mod, const std::filesystem::path& game, uint32_t serial, std::shared_ptr<void> keep,
 		const c_preview_pictures* linked = nullptr);
 
+	/*
+	* @brief Begin a frame with the selected game's opener. Null clears any previous source.
+	*/
+	void begin_source(rt_meshtool::open_preview_function* open, const std::filesystem::path& mod, const std::filesystem::path& game,
+		uint32_t serial, std::shared_ptr<void> keep);
+
 	struct s_shown {
 		fgui::image_handle m_image{}; // empty: not yet, or m_failed
 		bool m_failed = false;
-		std::string m_text;           // why it failed, for the user
+		std::string m_text;           // failure reason or partial preview warning
 		float m_retry_after = -1.f;   // seconds to retry an upload, negative: none
 	};
 
@@ -58,7 +64,7 @@ public:
 		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 	void end_frame(); // hands what was asked for to the worker
-	bool available() const { return m_open && !m_mod.empty(); }
+	bool available() const { return m_wanted.m_open && !m_mod.empty(); }
 
 private:
 	struct s_job {

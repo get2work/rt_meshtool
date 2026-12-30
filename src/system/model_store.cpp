@@ -35,11 +35,23 @@ namespace rt_meshtool {
 		return folders;
 	}
 
-	static bool is_ours(const fs::path& folder) { return !folder.filename().native().starts_with(L"_"); }
+	static bool is_ours(const fs::path& folder) {
+		const auto name = folder.filename().native();
+		return !name.empty() && name.front() != L'_' && name.back() != L'.' && name.back() != L' ' && name.find(L':') == name.npos && name.find(L'\0') == name.npos;
+	}
 
 	static std::optional<s_manifest> read_manifest(const fs::path& folder) {
-		const auto text = read_file(folder / manifest_name, largest_manifest);
+		const auto path = folder / manifest_name;
+		const DWORD attributes = GetFileAttributesW(path.c_str());
+		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+			return std::nullopt;
+		const auto text = read_file(path, largest_manifest);
 		return text ? parse_manifest(*text) : std::nullopt;
+	}
+
+	static bool belongs_to(const fs::path& folder, game_id id) {
+		const auto manifest = read_manifest(folder);
+		return manifest && manifest->m_game_id == id;
 	}
 
 	static store_result result_of(DWORD error) {
@@ -72,11 +84,11 @@ namespace rt_meshtool {
 		return SetFileInformationByHandle(file, FileDispositionInfoEx, &now, sizeof(now)) || SetFileInformationByHandle(file, FileDispositionInfo, &later, sizeof(later));
 	}
 
-	static store_result delete_listed(const fs::path& folder) {
+	static store_result delete_listed(const fs::path& folder, game_id id) {
 		if (!is_real_folder(folder))
 			return store_result::refused;
 		const auto manifest = read_manifest(folder);
-		if (!manifest)
+		if (!manifest || manifest->m_game_id != id)
 			return store_result::refused;
 
 		// all of them are open before the first one goes. the manifest is the last, so what goes wrong stays in the list
@@ -127,11 +139,11 @@ namespace rt_meshtool {
 		return result;
 	}
 
-	store_result remove_model(const fs::path& models, const fs::path& folder, std::chrono::milliseconds patience) {
+	store_result remove_model(const fs::path& models, const fs::path& folder, std::chrono::milliseconds patience, game_id id) {
 		const auto character = folder.parent_path();
-		if (character.parent_path() != models || !is_ours(character) || !is_ours(folder) || !is_real_folder(character))
+		if (!is_real_folder(models) || character.parent_path() != models || !is_ours(character) || !is_ours(folder) || !is_real_folder(character))
 			return store_result::refused;
-		const auto result = patiently(patience, [&] { return delete_listed(folder); });
+		const auto result = patiently(patience, [&] { return delete_listed(folder, id); });
 		if (result == store_result::done)
 			RemoveDirectoryW(character.c_str()); // only if that was its last model
 		return result;
@@ -151,10 +163,12 @@ namespace rt_meshtool {
 		return is_plain_name(result) ? result : "model" + (result.empty() ? "" : "_" + result);
 	}
 
-	s_model_place find_place(const fs::path& models, std::string_view character_id, std::string_view name) {
+	s_model_place find_place(const fs::path& models, std::string_view character_id, std::string_view name, game_id id) {
+		if (!is_id(character_id))
+			return {};
 		const auto character = models / character_id;
 		for (const auto& folder : folders_in(character))
-			if (const auto manifest = is_ours(folder) ? read_manifest(folder) : std::nullopt; manifest && manifest->m_name == name)
+			if (const auto manifest = is_ours(folder) ? read_manifest(folder) : std::nullopt; manifest && manifest->m_game_id == id && manifest->m_name == name)
 				return { folder, true };
 
 		const auto wanted = folder_name(name);
@@ -188,7 +202,9 @@ namespace rt_meshtool {
 		RemoveDirectoryW(work.c_str());
 	}
 
-	static store_result move_folder(const fs::path& from, const fs::path& to) {
+	static store_result move_folder(const fs::path& from, const fs::path& to, game_id id) {
+		if (!is_real_folder(from) || !belongs_to(from, id))
+			return store_result::refused;
 		if (MoveFileExW(from.c_str(), to.c_str(), 0))
 			return store_result::done;
 		// windows also calls it "access denied" when a file in the folder is open
@@ -196,49 +212,53 @@ namespace rt_meshtool {
 		return error == ERROR_ACCESS_DENIED ? store_result::in_use : result_of(error);
 	}
 
-	store_result place_model(const fs::path& models, const fs::path& work, const fs::path& place, std::chrono::milliseconds patience) {
+	store_result place_model(const fs::path& models, const fs::path& work, const fs::path& place, std::chrono::milliseconds patience, game_id id) {
 		const auto character = place.parent_path();
-		if (character.parent_path() != models || !is_ours(character) || !is_ours(place) || !read_manifest(work))
+		if (!is_real_folder(models) || character.parent_path() != models || !is_ours(character) || !is_ours(place) ||
+			work.parent_path() != models || !work.filename().native().starts_with(work_prefix) || !is_real_folder(work) || !belongs_to(work, id))
 			return store_result::refused;
 		CreateDirectoryW(character.c_str(), nullptr);
 		if (!is_real_folder(character))
 			return store_result::no_access;
 
 		if (!is_real_folder(place))
-			return patiently(patience, [&] { return move_folder(work, place); });
-		if (!read_manifest(place))
-			return store_result::refused;
+			return patiently(patience, [&] { return move_folder(work, place, id); });
 
 		const auto old = models / (std::wstring(old_prefix) + from_utf8(random_name()) + L"-" + place.filename().native());
-		if (const auto result = patiently(patience, [&] { return move_folder(place, old); }); result != store_result::done)
+		if (const auto result = patiently(patience, [&] { return move_folder(place, old, id); }); result != store_result::done)
 			return result;
-		if (const auto result = patiently(patience, [&] { return move_folder(work, place); }); result != store_result::done) {
-			patiently(patience, [&] { return move_folder(old, place); });
+		if (const auto result = patiently(patience, [&] { return move_folder(work, place, id); }); result != store_result::done) {
+			patiently(patience, [&] { return move_folder(old, place, id); });
 			return result;
 		}
-		delete_listed(old); // what is left of it goes at the next start
+		delete_listed(old, id); // what is left of it goes at the next start
 		return store_result::done;
 	}
 
-	void tidy_models(const fs::path& models) {
+	void tidy_models(const fs::path& models, game_id id) {
+		if (!is_real_folder(models))
+			return;
 		for (const auto& folder : folders_in(models)) {
 			const auto name = folder.filename().native();
 			if (name.starts_with(old_prefix) && name.size() > old_prefix.size() + random_length + 1) {
 				const auto manifest = read_manifest(folder);
-				if (!manifest)
+				if (!manifest || manifest->m_game_id != id)
 					continue;
 				const auto character = models / manifest->m_character_id;
 				const auto place = character / name.substr(old_prefix.size() + random_length + 1);
-				if (is_real_folder(place)) {
-					delete_listed(folder);
-				} else if (is_ours(place)) {
-					CreateDirectoryW(character.c_str(), nullptr);
-					move_folder(folder, place);
-				}
+				if (!is_ours(character) || !is_ours(place))
+					continue;
+				CreateDirectoryW(character.c_str(), nullptr);
+				if (!is_real_folder(character))
+					continue;
+				if (!is_real_folder(place))
+					move_folder(folder, place, id);
+				else if (belongs_to(place, id))
+					delete_listed(folder, id);
 			} else if (name.starts_with(work_prefix)) {
 				std::error_code error;
 				const auto changed = fs::last_write_time(folder, error);
-				if (!error && fs::file_time_type::clock::now() - changed > std::chrono::hours(24))
+				if (!error && fs::file_time_type::clock::now() - changed > std::chrono::hours(24) && belongs_to(folder, id))
 					drop_work_folder(folder); // a younger one can belong to a second window
 			}
 		}

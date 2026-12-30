@@ -58,22 +58,24 @@ static bool on_message(const fgui::s_window_message& message, LRESULT& result, v
 
 static void act(s_app& app, const s_action& wanted) {
 	auto& session = app.m_session;
+	const auto* const game = page_game(session.status());
+	const bool sp = game && game->m_id == game_id::silver_palace;
 	const HWND owner = fgui::window->handle;
 	switch (wanted.m_kind) {
 	case action::none: break;
 	case action::browse_scripts:
-		if (const auto folder = browse_folder(owner, L"Choose the Perception folder your scripts are in"); !folder.empty())
+		if (const auto folder = browse_folder(owner, sp ? L"Choose the scripts folder containing rt_sp" : L"Choose the Perception folder your scripts are in"); !folder.empty())
 			session.choose_scripts(folder);
 		break;
 	case action::browse_game:
-		if (const auto folder = browse_folder(owner, L"Choose the folder that contains GenshinImpact.exe"); !folder.empty())
+		if (const auto folder = browse_folder(owner, L"Choose the Genshin Impact or Silver Palace installation folder"); !folder.empty())
 			session.choose_game(folder);
 		break;
 	case action::browse_mod:
-		session.open_mod(browse_folder(owner, L"Choose the folder of the mod"));
+		session.open_mod(browse_folder(owner, sp ? L"Choose a folder with Silver Palace assets" : L"Choose the folder of the mod"));
 		break;
 	case action::browse_zip:
-		session.open_mod(browse_zip(owner, L"Choose the .zip of the mod"));
+		session.open_mod(browse_mod_file(owner, sp));
 		break;
 	case action::select_game: session.select_game(wanted.m_index); break;
 	case action::choose_mod: session.choose_mod(session.form().m_mod); break;
@@ -100,7 +102,9 @@ static bool run(s_app& app) {
 	fgui::c_ui_context ui;
 	c_widgets widgets(*fgui::render);
 	widgets.style(ui);
-	c_preview_pictures previews(*fgui::render, app.m_options.m_converter.m_open_preview, [] { fgui::render->wake(); });
+	const auto open_genshin = app.m_options.m_converter.m_open_preview;
+	const auto open_sp = app.m_options.m_converter.m_sp.m_open_preview;
+	c_preview_pictures previews(*fgui::render, nullptr, [] { fgui::render->wake(); });
 	c_preview_pictures saved(*fgui::render, app.m_options.m_open_saved_preview, [] { fgui::render->wake(); });
 	app.m_page.set_previews(&previews, &saved);
 	const struct s_unset {
@@ -149,9 +153,15 @@ static bool run(s_app& app) {
 		}
 
 		const auto show = [&](const s_status& status, s_form& form) {
-			const auto* const game = status.m_game >= 0 && status.m_game < static_cast<int>(status.m_games.size()) ? &status.m_games[static_cast<size_t>(status.m_game)] : nullptr;
-			const bool ready = status.m_mod_state == mod_state::ready && game;
-			previews.begin_frame(ready ? status.m_mod_folder : std::filesystem::path(), game ? game->m_folder : std::filesystem::path(), status.m_mod_serial, status.m_mod_keep);
+			const auto* const game = page_game(status);
+			open_preview_function* open = nullptr;
+			if (game && status.m_mod_state == mod_state::ready) {
+				switch (game->m_id) {
+				case game_id::genshin: open = open_genshin; break;
+				case game_id::silver_palace: open = open_sp; break;
+				}
+			}
+			previews.begin_source(open, status.m_mod_folder, game ? game->m_folder : std::filesystem::path(), status.m_mod_serial, status.m_mod_keep);
 			const bool focused = window.m_visible && window.m_focused && window.m_mode != fgui::window_mode::minimized;
 			const auto answer = app.m_page.draw(ui, widgets, status, form, focused, window.m_covered);
 			previews.end_frame();

@@ -2,6 +2,7 @@
 #include "core/mod/mod.h"
 
 #include <algorithm>
+#include <bit>
 #include <map>
 #include <set>
 #include <utility>
@@ -10,6 +11,7 @@
 #include "core/mod/mesh_reader.h"
 #include "core/mod/mod_files.h"
 #include "core/mod/toggles.h"
+#include "core/mod/wardrobe.h"
 
 namespace rt_meshtool {
 	namespace fs = std::filesystem;
@@ -20,6 +22,7 @@ namespace rt_meshtool {
 			s_ini m_ini;
 			ini_variables m_variables;
 			std::vector<s_toggle> m_toggles;
+			std::optional<s_wardrobe> m_wardrobe;
 			std::vector<s_replaced_mesh> m_meshes; // empty: it replaces none
 		};
 
@@ -126,9 +129,13 @@ namespace rt_meshtool {
 				each.m_ini.m_merged = merged_parts(content);
 				each.m_variables = default_variables(each.m_ini);
 				const bool replaces = c_mesh_reader::replaces_a_mesh(each.m_ini);
-				each.m_toggles = find_toggles(each.m_ini, each.m_variables, [&](const std::string& name) {
-					return replaces ? name.starts_with("textureoverride") : c_mesh_reader::is_face_section(name);
-				});
+				if (replaces)
+					each.m_wardrobe = find_wardrobe(each.m_ini, each.m_variables, each.m_toggles);
+				if (!each.m_wardrobe) {
+					each.m_toggles = find_toggles(each.m_ini, each.m_variables, [&](const std::string& name) {
+						return replaces ? name.starts_with("textureoverride") : c_mesh_reader::is_face_section(name);
+					});
+				}
 				if (!replaces) {
 					warn_about_rest(each, text.m_warnings);
 					others.push_back(std::move(each));
@@ -144,6 +151,10 @@ namespace rt_meshtool {
 				problem = { problem_kind::no_mod, {}, 0, "no ini file in the folder replaces a mesh" };
 				return false;
 			}
+
+			if (std::ranges::any_of(text.m_inis, [](const auto& ini) { return ini.m_wardrobe.has_value(); }))
+				text.m_warnings.push_back({ problem_kind::not_supported, {}, 0,
+					"the outfit cannot switch automatically offline. Separate game attachments that could not be matched, such as fur, capes and ribbons, stay original", false });
 
 			std::map<uint32_t, size_t> seen;
 			std::set<size_t> rivals;
@@ -180,9 +191,21 @@ namespace rt_meshtool {
 					if (option >= toggle.m_options.size())
 						return false;
 					const auto& values = toggle.m_options[option];
+					const auto& shown = toggle.m_shown;
+					if (shown.m_parent_distance) {
+						const auto parent = all[next - 1 - shown.m_parent_distance];
+						if (shown.applies_to(parent)) {
+							// one variable per set bit, in slot order. leave the other profiles at their defaults
+							const size_t field = std::popcount(shown.m_parent_mask & ((1u << parent) - 1));
+							ini.m_variables[toggle.m_variables[field]] = values[field];
+						}
+						continue;
+					}
 					for (size_t i = 0; i < values.size(); ++i)
 						ini.m_variables[toggle.m_variables[i]] = values[i];
 				}
+				if (ini.m_wardrobe && !apply_wardrobe(ini.m_ini, *ini.m_wardrobe, ini.m_variables))
+					return false;
 			}
 			return true;
 		}
@@ -232,11 +255,18 @@ namespace rt_meshtool {
 				add(text.data(), text.size() * sizeof(wchar_t) + 2);
 			};
 			for (const auto& mesh : mod.m_meshes) {
-				std::vector<uint8_t> used(mesh.m_positions.size(), mesh.m_game_triangles);
+				// until the game's ranges are known, any vertex might be used
+				std::vector<uint8_t> used(mesh.m_positions.size(), mesh.needs_game_triangles());
 				for (const auto& part : mesh.m_parts) {
-					if (!part.m_drawn || part.m_indices.empty())
+					if (!part.m_drawn || (part.m_indices.empty() && part.m_game_slices.empty() && !mesh.m_keep_unmatched))
 						continue;
 					add(&part.m_first_index, sizeof(part.m_first_index));
+					if (part.m_indices.empty() && part.m_game_slices.empty()) // hiding a range differs from leaving it alone
+						continue;
+					const size_t slices = part.m_game_slices.size();
+					add(&slices, sizeof(slices));
+					for (const auto& slice : part.m_game_slices)
+						add(slice.data(), slice.size() * sizeof(uint32_t));
 					add(part.m_indices.data(), part.m_indices.size() * sizeof(uint32_t));
 					for (const auto& file : part.m_textures)
 						add_path(file);
@@ -247,6 +277,8 @@ namespace rt_meshtool {
 					if (used[i]) {
 						add(&mesh.m_positions[i], sizeof(mesh.m_positions[i]));
 						add(&mesh.m_blends[i], sizeof(mesh.m_blends[i]));
+						if (mesh.m_keep_unmatched)
+							add(&mesh.m_colors[i], sizeof(mesh.m_colors[i]));
 						add(&mesh.m_uvs[i * mesh.m_uv_sets], sizeof(mesh.m_uvs[0]) * mesh.m_uv_sets);
 					}
 			}
@@ -254,25 +286,53 @@ namespace rt_meshtool {
 			return hash;
 		}
 
-		// a choice whose options all look the same is not offered. a choice that cannot be read with some option is kept
+		// a comparison with the game leaves no replacement to convert. a partial mesh or a bad command is not a comparison
+		bool bypasses_all(const fs::path& folder, const s_mod_text& text, const s_mod_ini& ini) {
+			if (ini.m_meshes.empty() || std::ranges::any_of(text.m_inis, [&](const s_mod_ini& each) { return &each != &ini && !each.m_meshes.empty(); }))
+				return false;
+			s_problem ignored;
+			fs::path diffuse;
+			std::vector<s_problem> warnings;
+			return c_mesh_reader(folder, ini.m_file, ini.m_ini, ini.m_variables, ignored).bypasses_meshes() &&
+				c_mesh_reader(folder, ini.m_file, ini.m_ini, ini.m_variables, ignored).read_face(diffuse, warnings);
+		}
+
+		// keep unreadable choices except a binary switch back to the game with a readable default
 		std::vector<uint8_t> find_hidden(const fs::path& folder, s_mod_text& text, s_mod_cache& cache) {
 			const auto defaults = defaults_of(text);
 			std::vector<uint8_t> hidden(defaults.size());
-			std::optional<uint64_t> base;
+			if (std::ranges::none_of(text.m_inis, [](const auto& ini) { return !ini.m_wardrobe && !ini.m_toggles.empty(); }))
+				return hidden;
+
+			// option zero need not be the default. compare every choice with the same readable model
+			uint64_t base = 0;
+			{
+				s_problem ignored;
+				s_mod mod;
+				if (!set_all(text, defaults) || !read_meshes(folder, text, {}, mod, ignored, &cache.m_files))
+					return hidden;
+				base = look_of(mod);
+			}
 			size_t next = 0;
 			for (const auto& ini : text.m_inis)
 				for (const auto& toggle : ini.m_toggles) {
 					const size_t number = next++;
+					if (ini.m_wardrobe) // a choice may only change another outfit
+						continue;
 					bool same = true;
 					for (uint32_t option = 0; same && option < toggle.m_options.size(); ++option) {
+						if (option == defaults[number])
+							continue;
 						auto all = defaults;
 						all[number] = option;
 						s_problem ignored;
 						s_mod mod;
-						same = set_all(text, all) && read_meshes(folder, text, {}, mod, ignored, &cache.m_files);
-						if (same && !base)
-							base = look_of(mod);
-						same = same && look_of(mod) == *base;
+						if (!set_all(text, all))
+							same = false;
+						else if (read_meshes(folder, text, {}, mod, ignored, &cache.m_files))
+							same = look_of(mod) == base;
+						else
+							same = toggle.m_options.size() == 2 && bypasses_all(folder, text, ini);
 					}
 					hidden[number] = same;
 				}
@@ -293,7 +353,7 @@ namespace rt_meshtool {
 			std::map<fs::path, bool> srgb;
 			for (const auto& mesh : mod.m_meshes)
 				for (const auto& part : mesh.m_parts) {
-					if (!part.m_drawn || part.m_indices.empty())
+					if (!part.m_drawn || (part.m_indices.empty() && part.m_game_slices.empty()))
 						continue;
 					for (const auto kind : { texture_kind::diffuse, texture_kind::light_map })
 						if (const auto& file = part.m_textures[static_cast<size_t>(kind)]; !file.empty())
@@ -358,7 +418,7 @@ namespace rt_meshtool {
 			}
 		}
 		s_mod mod;
-		if (!read_meshes(folder, text, {}, mod, problem, &files.m_files) || !check_textures(folder, mod, problem))
+		if (!choose(text, hidden, {}, problem) || !read_meshes(folder, text, {}, mod, problem, &files.m_files) || !check_textures(folder, mod, problem))
 			info.m_problems.push_back(std::move(problem));
 		info.m_problems.insert(info.m_problems.end(), std::make_move_iterator(text.m_warnings.begin()), std::make_move_iterator(text.m_warnings.end()));
 		info.m_problems.insert(info.m_problems.end(), std::make_move_iterator(mod.m_warnings.begin()), std::make_move_iterator(mod.m_warnings.end()));

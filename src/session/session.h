@@ -41,7 +41,7 @@ namespace rt_meshtool {
 		void choose_game(const std::filesystem::path& folder);
 		void select_game(int index);
 
-		void open_mod(const std::filesystem::path& mod); // a folder, a .zip or a file in the folder of the mod
+		void open_mod(const std::filesystem::path& mod); // a folder, a .zip, a Genshin .ini or a Silver Palace mesh file
 		void choose_mod(int index);
 
 		/*
@@ -65,8 +65,11 @@ namespace rt_meshtool {
 
 	private:
 		void take_scripts(const std::filesystem::path& folder);
-		void take_games();
+		void check_scripts(const std::filesystem::path& folder);
+		void take_games(const s_game* preferred = nullptr);
 		void check_game();
+		void refresh_folders();
+		bool accepts_source(const std::filesystem::path& path) const;
 		void list();
 		void clear_mod(const std::filesystem::path& mod); // what a job still finds out about the one before is not taken
 		void refuse_mod(s_message message);
@@ -79,7 +82,9 @@ namespace rt_meshtool {
 		void drop_blocked();
 		void find_reason();
 		void read_waiting_mod();
+		void invalidate_on_game_switch();
 		friend struct s_update_test;
+		friend struct s_session_test;
 		void set_check(bool enabled);
 		void stop_update();
 		void start_update();
@@ -87,7 +92,8 @@ namespace rt_meshtool {
 		void apply_update(); // the verified new exe is in place, this one goes
 
 		const s_game* game() const;
-		std::filesystem::path models() const { return models_folder(m_status.m_scripts.m_path); }
+		game_id selected_game_id() const;
+		std::filesystem::path models() const { return models_folder(m_status.m_scripts.m_path, selected_game_id()); }
 		std::string drive() const;
 
 		const s_converter m_converter;
@@ -98,12 +104,14 @@ namespace rt_meshtool {
 		check_state m_check = check_state::idle;
 		s_update m_staged;
 
+		bool m_refresh_pending = false;
+		std::filesystem::path m_scripts_start;    // the nearest root can differ by title
 		std::optional<s_game> m_added_game;        // by hand
 		uint32_t m_mod_serial = 0;                 // of the mod that was opened last
 		std::filesystem::path m_folder;            // that was inspected, for a zip not the one the user chose
 		std::shared_ptr<void> m_unpacked;          // keeps the files of a zip
 		std::filesystem::path m_next_mod;          // came while another one was being read
-		std::filesystem::path m_unread;            // the folder that is read as soon as the game is known
+		std::filesystem::path m_unread;            // original input, not an extracted folder
 		std::optional<s_manifest> m_again;         // the model that is made once more from the mod being read
 		std::string m_again_inner;                 // which of several mods it was made from
 		std::filesystem::path m_work, m_place;     // of the conversion that runs or is blocked

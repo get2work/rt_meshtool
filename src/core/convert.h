@@ -11,6 +11,7 @@
 
 // what the window and the command line share with the converter. all text is utf-8
 namespace rt_meshtool {
+	enum class game_id : uint8_t { genshin, silver_palace };
 	enum class game_edition : uint8_t { global, china };
 
 	enum class problem_kind : uint8_t {
@@ -40,6 +41,23 @@ namespace rt_meshtool {
 		std::string m_name;
 		std::vector<std::string> m_options; // at least two
 		uint32_t m_default = 0;             // index in m_options
+		uint32_t m_parent_distance = 0, m_parent_mask = 0; // rows back to the parent (0: always shown), one bit per parent option
+
+		bool applies_to(uint32_t parent_option) const {
+			return !m_parent_distance || (parent_option < 32 && (m_parent_mask & (1u << parent_option)));
+		}
+	};
+
+	enum class rig_match : uint8_t { unknown, compatible, incompatible };
+
+	struct s_inspected_part {
+		std::string m_name, m_asset_path, m_skeleton; // virtual paths only, empty when unknown
+		bool m_matched = false; // matched the indexed mesh, not a skeleton or weights check
+		std::vector<std::string> m_materials; // referenced packages by name, not material bindings
+		rig_match m_rig = rig_match::unknown; // named hierarchy only, not bind pose or weights
+		uint32_t m_bones = 0, m_target_bones = 0;
+		std::vector<std::string> m_material_slots; // like m_bones, from the preview source, not the indexed mesh
+		std::string m_outfit; // display name, empty if unknown
 	};
 
 	struct s_inspection {
@@ -51,6 +69,7 @@ namespace rt_meshtool {
 		std::vector<s_variant> m_variants;
 		std::vector<std::filesystem::path> m_mods; // several mods in the folder: inspect one of these. all fields above are empty then
 		std::vector<s_problem> m_problems;
+		std::vector<s_inspected_part> m_parts; // Silver Palace only
 	};
 
 	struct s_convert_request {
@@ -109,6 +128,7 @@ namespace rt_meshtool {
 		uint32_t m_height = 0;
 		std::vector<uint8_t> m_rgba; // 4 bytes for each pixel, top row first, straight alpha, transparent background
 		std::vector<s_problem> m_problems;
+		std::string m_partial_warning; // only when the picture is missing parts of the selected model
 	};
 
 	/*

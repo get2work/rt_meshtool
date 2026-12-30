@@ -6,8 +6,10 @@
 #include <string_view>
 
 #include "app/window.h"
+#include "core/sp/sp.h"
 #include "core/version.h"
 #include "system/files.h"
+#include "system/library.h"
 #include "system/scripts_folder.h"
 #include "system/update.h"
 
@@ -30,6 +32,7 @@ int __stdcall WinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ int) 
 	options.m_title = "rt_meshtool " + std::string(rt_meshtool::version());
 	options.m_start = rt_meshtool::program_folder();
 	options.m_converter = { rt_meshtool::inspect, rt_meshtool::convert, rt_meshtool::unpack_zip, rt_meshtool::open_preview, {}, rt_meshtool::rebuild_library };
+	options.m_converter.m_sp = { rt_meshtool::sp::inspect, nullptr, rt_meshtool::unpack_zip, rt_meshtool::sp::open_preview, {}, nullptr };
 	options.m_open_saved_preview = rt_meshtool::open_saved_preview;
 	options.m_self_update = !no_update;
 	options.m_updated = updated;

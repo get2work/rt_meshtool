@@ -99,10 +99,10 @@ void c_page::draw_about() {
 			s_ui_label_desc title;
 			title.m_semibold = true;
 			m_ui->label("rt_meshtool " + std::string(version()) + (commit().empty() ? "" : ", " + std::string(commit())), title);
-			m_ui->label("Converts Genshin character mods into models for your scripts.", text);
+			m_ui->label("Converts Genshin Impact character mods into models for your scripts. For Silver Palace, inspect Zen (.uasset), GLB or FBX files offline. For packaged mods, choose a folder or ZIP with matching .utoc and .ucas files. A matching .pak is optional. Cooked mesh previews require supported, self-contained LOD0 data stored inline.", text);
 			m_ui->label("Source: https://github.com/get2work/rt_meshtool", text);
 			m_ui->label("GPL-3.0, no warranty. You may use, share and change this program under the terms of that licence.", text);
-			m_ui->label("It writes only into your scripts folder. Genshin's files and your mods are only read, and it uses no network.", text);
+			m_ui->label("Game files and source mods are read only. This app has no Silver Palace converter or game loader.", text);
 			m_ui->label("Not affiliated with HoYoverse.", text);
 		} else if (m_about_tab == 1) {
 			m_ui->label(text_resource(resource_licence), small_text);

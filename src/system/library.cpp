@@ -121,6 +121,10 @@ namespace rt_meshtool {
 				const auto& manifest = model.m_manifest;
 				const auto name = to_utf8(model.m_folder.filename().native());
 				const auto skip = [&](const std::string& text) { warnings.push_back({ problem_kind::file_damaged, name, 0, {}, false, text }); };
+				if (manifest.m_game_id != game_id::genshin) {
+					skip(name + " was left out of the library: it was made for another game.");
+					continue;
+				}
 				if (model.m_damaged) {
 					skip(name + " was left out of the library: its files are missing or changed.");
 					continue;

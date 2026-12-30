@@ -32,11 +32,34 @@ static s_manifest invented(const std::string& name) {
 	return manifest;
 }
 
+static s_manifest invented_sp(const std::string& name) {
+	s_manifest manifest;
+	manifest.m_app = "0.2.0";
+	manifest.m_name = name;
+	manifest.m_game_id = game_id::silver_palace;
+	manifest.m_version = "0.8.1";
+	manifest.m_build_fingerprint = std::string(40, 'c');
+	manifest.m_character_id = "hero";
+	manifest.m_character = "Hero";
+	manifest.m_outfit_id = "default";
+	manifest.m_outfit = "Default";
+	manifest.m_variants = { { "Accessory", "On" } };
+	manifest.m_files = { { "model.blk", 5, std::string(64, 'd') } };
+	manifest.m_parts = { { "body", "model.blk", "Characters/hero/Body.uasset", "hero_skel" } };
+	return manifest;
+}
+
 static void write_model(const fs::path& folder, const std::string& name) {
 	fs::create_directories(folder);
 	std::ofstream(folder / "model.blk") << "12345";
 	std::ofstream(folder / "card.png") << "123";
 	std::ofstream(folder / manifest_name, std::ios::binary) << manifest_text(invented(name));
+}
+
+static void write_model_sp(const fs::path& folder, const std::string& name) {
+	fs::create_directories(folder);
+	std::ofstream(folder / "model.blk") << "12345";
+	std::ofstream(folder / manifest_name, std::ios::binary) << manifest_text(invented_sp(name));
 }
 
 TEST(json) {
@@ -223,6 +246,73 @@ static void test_tidy(const fs::path& models) {
 	CHECK(fs::exists(models / "_new-abcdefgh") && !fs::exists(models / "_new-hgfedcba"));
 }
 
+static void test_foreign_sp(const fs::path& models) {
+	// GI conversion must never overwrite a foreign SP manifest with the same visible name
+	const auto sp_folder = models / "hero" / "costume";
+	write_model_sp(sp_folder, "Costume");
+	CHECK(fs::exists(sp_folder / manifest_name));
+
+	// find_place for a GI model named "Costume" must NOT return the SP folder as taken
+	const auto place = find_place(models, "hero", "Costume");
+	CHECK(!place.m_taken);
+	CHECK(place.m_folder != sp_folder);
+	CHECK(place.m_folder.filename().native().starts_with(L"costume_"));
+
+	// SP folder must remain intact
+	CHECK(fs::exists(sp_folder / manifest_name));
+	CHECK(fs::exists(sp_folder / "model.blk"));
+}
+
+static void test_title_isolation(const fs::path& models) {
+	constexpr auto sp = game_id::silver_palace;
+	const auto gi_place = models / "hero" / "costume";
+	write_model(gi_place, "Costume");
+	const auto place = find_place(models, "hero", "Costume", sp);
+	CHECK(!place.m_taken && place.m_folder == models / "hero" / "costume_2");
+	const auto staged = make_work_folder(models);
+	write_model_sp(staged, "Costume");
+	CHECK(place_model(models, staged, place.m_folder, at_once) == store_result::refused);
+	CHECK(place_model(models, staged, gi_place, at_once, sp) == store_result::refused);
+	CHECK(remove_model(models, gi_place, at_once, sp) == store_result::refused);
+	CHECK(fs::exists(gi_place / "card.png") && fs::exists(staged / manifest_name));
+	CHECK(place_model(models, staged, place.m_folder, at_once, sp) == store_result::done);
+	const auto again = find_place(models, "hero", "Costume", sp);
+	CHECK(again.m_taken && again.m_folder == place.m_folder);
+	CHECK(find_place(models, "hero", "Costume").m_folder == gi_place);
+
+	const auto other = make_work_folder(models);
+	write_model(other, "Costume");
+	CHECK(place_model(models, other, place.m_folder, at_once) == store_result::refused);
+	CHECK(place_model(models, other, place.m_folder, at_once, sp) == store_result::refused);
+	CHECK(remove_model(models, place.m_folder, at_once) == store_result::refused);
+	CHECK(fs::exists(other / "card.png") && fs::exists(place.m_folder / manifest_name));
+	const auto next = make_work_folder(models);
+	write_model_sp(next, "Costume");
+	std::ofstream(next / "model.blk") << "54321";
+	CHECK(place_model(models, next, place.m_folder, at_once, sp) == store_result::done);
+	CHECK(read_file(place.m_folder / "model.blk", 10) == "54321");
+	CHECK(remove_model(models, place.m_folder, at_once, sp) == store_result::done);
+	CHECK(!fs::exists(place.m_folder) && fs::exists(gi_place / "card.png"));
+
+	const auto lost = models / "_old-abcdefgh-lost", conflict = models / "_old-abcdefgh-costume";
+	const auto pending = models / "_new-abcdefgh", unknown = models / "_new-unknownx";
+	write_model_sp(lost, "Lost");
+	write_model_sp(conflict, "Costume");
+	write_model_sp(pending, "Pending");
+	fs::create_directory(unknown);
+	std::ofstream(unknown / manifest_name) << "unreadable";
+	for (const auto& folder : { other, pending, unknown })
+		fs::last_write_time(folder, fs::file_time_type::clock::now() - std::chrono::hours(30));
+	tidy_models(models);
+	CHECK(!fs::exists(other) && fs::exists(pending / manifest_name) && fs::exists(lost / manifest_name));
+	write_model(other, "Other");
+	fs::last_write_time(other, fs::file_time_type::clock::now() - std::chrono::hours(30));
+	tidy_models(models, sp);
+	CHECK(!fs::exists(pending) && !fs::exists(lost) && fs::exists(models / "hero" / "lost" / manifest_name));
+	CHECK(fs::exists(conflict / manifest_name) && fs::exists(gi_place / "card.png"));
+	CHECK(fs::exists(other / manifest_name) && fs::exists(unknown / manifest_name));
+}
+
 TEST(store) {
 	test_manifest();
 	const auto models = work / "models";
@@ -231,5 +321,7 @@ TEST(store) {
 	test_remove(models);
 	test_links(work, models);
 	test_place(models);
+	test_foreign_sp(models);
 	test_tidy(models);
+	test_title_isolation(work / "mixed");
 }

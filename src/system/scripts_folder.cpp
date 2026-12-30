@@ -2,24 +2,120 @@
 #include "system/scripts_folder.h"
 
 #include <Windows.h>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include "system/files.h"
 
+namespace fs = std::filesystem;
+
 namespace rt_meshtool {
-	std::optional<std::filesystem::path> find_scripts_folder(const std::filesystem::path& start) {
+	static bool device_name(const std::wstring& name) {
+		auto stem = name.substr(0, name.find(L'.'));
+		while (!stem.empty() && stem.back() == L' ')
+			stem.pop_back();
+		for (const auto* device : { L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$" })
+			if (_wcsicmp(stem.c_str(), device) == 0)
+				return true;
+		return stem.size() == 4 && (_wcsnicmp(stem.c_str(), L"COM", 3) == 0 || _wcsnicmp(stem.c_str(), L"LPT", 3) == 0) &&
+			((stem.back() >= L'0' && stem.back() <= L'9') || std::wstring_view(L"\u00b9\u00b2\u00b3").find(stem.back()) != std::wstring_view::npos);
+	}
+
+	// inspect each parent before looking below it, including when the destination is still missing
+	static folder_state check_directory(const fs::path& path) {
+		if (!path.is_absolute() || path.root_name().native().size() != 2 || is_remote(path))
+			return folder_state::network;
+		auto folder = path.root_path();
+		bool missing = false;
+		for (const auto& part : path.relative_path()) {
+			const auto& name = part.native();
+			if (name.empty())
+				continue;
+			if (name.back() == L'.' || name.back() == L' ' || name.find_first_of(L":<>\"|?*") != name.npos || name.find(L'\0') != name.npos || device_name(name))
+				return folder_state::wrong;
+			if (missing)
+				continue;
+			folder /= part;
+			const DWORD attributes = GetFileAttributesW(folder.c_str());
+			if (attributes == INVALID_FILE_ATTRIBUTES) {
+				if (const DWORD error = GetLastError(); error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+					return folder_state::no_access;
+				missing = true;
+			} else if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+				return folder_state::no_access;
+			} else if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+				return folder_state::wrong;
+			}
+		}
+		return missing ? folder_state::gone : folder_state::good;
+	}
+
+	static bool contains(const fs::path& parent, const fs::path& path) {
+		auto here = path.begin();
+		for (const auto& part : parent) {
+			if (part.empty())
+				continue;
+			if (here == path.end() || CompareStringOrdinal(part.c_str(), -1, here->c_str(), -1, TRUE) != CSTR_EQUAL)
+				return false;
+			++here;
+		}
+		return true;
+	}
+
+	bool is_sp_output(const fs::path& path, const fs::path& game) {
+		const auto state = check_directory(path);
+		if (state != folder_state::good && state != folder_state::gone)
+			return false;
+		fs::path models;
+		for (auto folder = path; folder != folder.root_path(); folder = folder.parent_path()) {
+			if (_wcsicmp(folder.filename().c_str(), L"rt_genshin") == 0)
+				return false;
+			if (_wcsicmp(folder.filename().c_str(), L"models") == 0 && _wcsicmp(folder.parent_path().filename().c_str(), L"rt_sp") == 0)
+				models = folder;
+		}
+		if (models.empty() || check_directory(models.parent_path()) != folder_state::good)
+			return false;
+		if (game.empty())
+			return true;
+		const auto installed = check_directory(game);
+		if (installed != folder_state::good && installed != folder_state::gone)
+			return false;
+		std::error_code error;
+		const auto root = fs::weakly_canonical(models, error);
+		if (error)
+			return false;
+		const auto install = fs::weakly_canonical(game, error);
+		return !error && !contains(install, root) && !contains(root, install);
+	}
+
+	static std::optional<fs::path> nearest_scripts_folder(const fs::path& start, std::initializer_list<const wchar_t*> titles) {
 		for (auto folder = start; !folder.empty(); folder = folder.parent_path()) {
-			std::error_code ignored; // a folder that cannot be read is not the one
-			if (std::filesystem::is_directory(folder / "rt_genshin", ignored))
-				return folder;
+			for (const auto* title : titles) {
+				const DWORD attributes = GetFileAttributesW((folder / title).c_str());
+				if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY))
+					return folder;
+			}
 			if (folder == folder.parent_path())
 				break;
 		}
 		return std::nullopt;
 	}
 
-	std::filesystem::path program_path() {
+	std::optional<fs::path> find_scripts_folder(const fs::path& start) {
+		return nearest_scripts_folder(start, { L"rt_genshin", L"rt_sp" });
+	}
+
+	std::optional<fs::path> find_scripts_folder(const fs::path& start, game_id id) {
+		if (id == game_id::genshin)
+			return nearest_scripts_folder(start, { L"rt_genshin" });
+		if (id == game_id::silver_palace)
+			return nearest_scripts_folder(start, { L"rt_sp" });
+		return std::nullopt;
+	}
+
+	fs::path program_path() {
 		std::wstring name(MAX_PATH, L'\0');
 		for (;;) {
 			const DWORD length = GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
@@ -33,16 +129,22 @@ namespace rt_meshtool {
 		}
 	}
 
-	std::filesystem::path program_folder() {
+	fs::path program_folder() {
 		return program_path().parent_path();
 	}
 
-	std::filesystem::path models_folder(const std::filesystem::path& scripts) {
+	fs::path models_folder(const fs::path& scripts) {
+		return scripts / "rt_genshin" / "models";
+	}
+
+	fs::path models_folder(const fs::path& scripts, game_id id) {
+		if (id == game_id::silver_palace)
+			return scripts / "rt_sp" / "models";
 		return scripts / "rt_genshin" / "models";
 	}
 
 	// the rights of a folder do not tell everything: windows security can refuse single programs
-	static bool can_write(const std::filesystem::path& folder) {
+	static bool can_write(const fs::path& folder) {
 		const auto name = folder / ("_test-" + random_name());
 		const HANDLE file = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
 		if (file == INVALID_HANDLE_VALUE)
@@ -51,25 +153,41 @@ namespace rt_meshtool {
 		return true;
 	}
 
-	s_scripts_folder open_scripts_folder(const std::filesystem::path& chosen) {
+	s_scripts_folder open_scripts_folder(const fs::path& chosen, game_id id) {
 		if (chosen.empty())
 			return {};
 		if (is_remote(chosen))
 			return { chosen, folder_state::network };
-
 		std::error_code error;
-		const auto kind = std::filesystem::status(chosen, error).type();
-		if (kind == std::filesystem::file_type::not_found)
-			return { chosen, folder_state::gone };
-		if (kind != std::filesystem::file_type::directory)
-			return { chosen, kind == std::filesystem::file_type::regular ? folder_state::wrong : folder_state::no_access };
+		const auto absolute = chosen.is_absolute() ? chosen : fs::absolute(chosen, error);
+		if (error)
+			return { chosen, folder_state::no_access };
+		if (const auto state = check_directory(absolute); state != folder_state::good)
+			return { chosen, state };
 
-		const auto found = find_scripts_folder(chosen);
-		if (!found)
+		if (id != game_id::genshin && id != game_id::silver_palace)
 			return { chosen, folder_state::wrong };
+		const auto found = find_scripts_folder(chosen, id);
+		if (!found)
+			return { find_scripts_folder(chosen).value_or(chosen), folder_state::wrong };
 
-		const auto models = models_folder(*found);
-		std::filesystem::create_directory(models, error);
-		return { *found, can_write(models) ? folder_state::good : folder_state::no_access };
+		const auto models = models_folder(*found, id);
+		const auto target = models.is_absolute() ? models : fs::absolute(models, error);
+		if (error)
+			return { *found, folder_state::no_access };
+		const auto title = check_directory(target.parent_path());
+		if (title != folder_state::good)
+			return { *found, title == folder_state::gone ? folder_state::wrong : title };
+		if (id == game_id::silver_palace && !is_sp_output(target, {}))
+			return { *found, folder_state::no_access };
+		if (id == game_id::genshin) {
+			for (const auto& part : target.relative_path())
+				if (_wcsicmp(part.c_str(), L"rt_sp") == 0)
+					return { *found, folder_state::no_access };
+		}
+		if (check_directory(target) == folder_state::gone)
+			fs::create_directory(target, error);
+		const bool writable = !error && check_directory(target) == folder_state::good && can_write(target);
+		return { *found, writable ? folder_state::good : folder_state::no_access };
 	}
 }

@@ -31,6 +31,11 @@ namespace rt_meshtool {
 	};
 
 	/*
+	* @brief Checks an absolute Silver Palace input and its parents before any other file query.
+	*/
+	bool is_local_sp_source(const std::filesystem::path& path);
+
+	/*
 	* @param models - an existing folder. Written is only into a new folder in it.
 	* @brief Unpacks everything or nothing. The zip is hostile: no name in it can lead out of the new folder.
 	*/

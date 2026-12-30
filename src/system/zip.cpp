@@ -4,6 +4,7 @@
 #include <Windows.h>
 #include <algorithm>
 #include <array>
+#include <cwchar>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -157,6 +158,64 @@ namespace rt_meshtool {
 		while (stem.ends_with(' ')) // windows leaves them out
 			stem.pop_back();
 		return !stem.empty() && is_plain_name(stem + "_") && !is_plain_name(stem);
+	}
+
+	static bool local_drive(const fs::path& root) {
+		// exclude mapped drives and aliases into other paths before asking the volume
+		wchar_t target[MAX_PATH]{};
+		if (!QueryDosDeviceW(root.root_name().c_str(), target, MAX_PATH))
+			return false;
+		constexpr std::wstring_view prefix = LR"(\Device\)";
+		const std::wstring_view device(target);
+		if (!device.starts_with(prefix) || device.find(L'\\', prefix.size()) != device.npos)
+			return false;
+		const auto type = GetDriveTypeW(root.c_str());
+		return type == DRIVE_FIXED || type == DRIVE_REMOVABLE || type == DRIVE_RAMDISK;
+	}
+
+	bool is_local_sp_source(const fs::path& path) {
+		auto absolute = path;
+		const auto& text = absolute.make_preferred().native();
+		const auto root = absolute.root_path();
+		if (!absolute.is_absolute() || root.native().size() != 3 || text[1] != L':' || text.find(L"\\\\") != text.npos)
+			return false;
+		const auto relative = absolute.relative_path();
+		for (const auto& part : relative) {
+			const auto& name = part.native();
+			if (name.empty()) // trailing separator
+				continue;
+			if (name.back() == L'.' || name.back() == L' ' || name.find_first_of(L":*?\"<>|") != name.npos ||
+				std::ranges::any_of(name, [](wchar_t c) { return c < 0x20; }) || is_device(name))
+				return false;
+			auto stem = name.substr(0, name.find(L'.'));
+			while (stem.ends_with(L' '))
+				stem.pop_back();
+			if (!_wcsicmp(stem.c_str(), L"CONIN$") || !_wcsicmp(stem.c_str(), L"CONOUT$"))
+				return false;
+		}
+		if (!local_drive(root))
+			return false;
+
+		// keep parents open without delete sharing while walking down to the selection
+		std::vector<file_handle> handles;
+		auto current = root;
+		auto next = relative.begin();
+		for (;;) {
+			auto file = open_file(current, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
+				FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
+			BY_HANDLE_FILE_INFORMATION info{};
+			if (!file || GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &info) ||
+				(info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE)))
+				return false;
+			if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+				return next == relative.end() && absolute.has_filename() && info.nNumberOfLinks == 1;
+			if (next == relative.end() || next->empty())
+				return true;
+			if (handles.size() >= 128)
+				return false;
+			handles.push_back(std::move(file));
+			current /= *next++;
+		}
 	}
 
 	// nothing: windows would not take the name as it is, or it leads somewhere else

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3 (released 2026-12-30)
+
+- Genshin Impact mods can now use part overrides without a separate index buffer (IB) section. Custom triangle ranges can share a mesh with the game's original ranges. Parts the mod leaves alone keep their original triangles.
+- When several draws in one range use different textures, Mesh Tool bakes them into one atlas. The usual size and tiling limits still apply. Different material maps cannot be packed together.
+- If a texture filter depends on pixel shader inputs unavailable offline, Mesh Tool warns and uses the mod author's `else` textures. Without an `else`, it keeps the previous textures.
+- Mesh Tool hides two-way in-game comparison switches when the alternate option disables all replacement meshes. Selecting that option could leave the preview blank and trigger a missing position buffer error.
+- Genshin Impact: the Anastasya Layers v1.3 layout now supports manual Everyday, Swim and Honor outfit choices and their layers. Preview or convert one offline snapshot at a time.
+- Silver Palace: inspect loose meshes and packaged mods offline and preview supported outfit parts. Mesh Tool warns when a preview is partial. Conversion, packaging, library rebuilds and mounting are disabled.
+
 ## 0.1.2 (released 2026-12-28)
 
 - The Vermilion preview is larger and brighter, with smoother dragging. Choose **Enlarge** to take a closer look. Drag to rotate and tilt, switch to **Pan**, zoom with **-** and **+**, or turn on **Auto-rotate**. Click **Back** or press **Esc** to return.

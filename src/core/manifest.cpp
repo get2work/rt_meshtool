@@ -9,7 +9,8 @@
 
 namespace rt_meshtool {
 	static constexpr uint64_t known_format = 3;
-	static constexpr size_t most_files = 64, most_bundles = 256, most_prefabs = 256;
+	static constexpr uint64_t known_format_sp = 4;
+	static constexpr size_t most_files = 64, most_bundles = 256, most_parts = 256, most_prefabs = 256;
 	static constexpr size_t longest_name = 200; // bytes
 
 	static bool only(std::string_view text, std::string_view others) {
@@ -67,6 +68,55 @@ namespace rt_meshtool {
 		return whole && *whole == number;
 	}
 
+	static bool is_asset_path(std::string_view text) {
+		if (text.empty() || text.size() > longest_name || text.front() == '/' || text.back() == '/')
+			return false;
+		for (const char c : text) {
+			if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+				return false;
+			if (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+				return false;
+		}
+		// reject empty, '.' and '..' segments
+		size_t start = 0;
+		while (start <= text.size()) {
+			const size_t end = text.find('/', start);
+			const auto segment = text.substr(start, end == std::string_view::npos ? text.size() - start : end - start);
+			if (segment.empty() || segment == "." || segment == "..")
+				return false;
+			if (end == std::string_view::npos)
+				break;
+			start = end + 1;
+		}
+		return true;
+	}
+
+	static bool read_parts(const s_json& list, const std::vector<s_manifest_file>& files, std::vector<s_manifest_part>& parts) {
+		if (list.m_list.empty() || list.m_list.size() > most_parts)
+			return false;
+		for (const auto& entry : list.m_list) {
+			s_manifest_part part;
+			part.m_name = entry["name"].m_text;
+			part.m_file = entry["file"].m_text;
+			part.m_asset_path = entry["asset_path"].m_text;
+			part.m_skeleton = entry["skeleton"].m_text;
+			const auto name = lower(part.m_name), file_name = lower(part.m_file);
+			if (!is_id(name) || !is_plain_name(file_name) || file_name == manifest_name || !is_asset_path(part.m_asset_path))
+				return false;
+			if (!part.m_skeleton.empty() && !is_id(part.m_skeleton))
+				return false;
+			const bool twice = std::any_of(parts.begin(), parts.end(), [&](const s_manifest_part& other) { return lower(other.m_name) == name; });
+			const bool file_twice = std::any_of(parts.begin(), parts.end(), [&](const s_manifest_part& other) { return lower(other.m_file) == file_name; });
+			if (twice || file_twice)
+				return false;
+			const auto has_file = std::any_of(files.begin(), files.end(), [&](const s_manifest_file& f) { return lower(f.m_name) == file_name; });
+			if (!has_file)
+				return false;
+			parts.push_back(std::move(part));
+		}
+		return true;
+	}
+
 	static bool read_bundles(const s_json& list, const std::vector<s_manifest_file>& files, std::vector<s_manifest_bundle>& bundles) {
 		const auto model = std::find_if(files.begin(), files.end(), [](const s_manifest_file& file) { return file.m_name == model_name; });
 		if (model == files.end() || list.m_list.empty() || list.m_list.size() > most_bundles)
@@ -114,7 +164,10 @@ namespace rt_meshtool {
 
 	std::optional<s_manifest> parse_manifest(std::string_view text) {
 		const auto parsed = parse_json(text);
-		if (!parsed || (*parsed)["format"].whole() != known_format)
+		if (!parsed)
+			return std::nullopt;
+		const auto format = (*parsed)["format"].whole();
+		if (format != known_format && format != known_format_sp)
 			return std::nullopt;
 
 		const auto& root = *parsed;
@@ -123,15 +176,39 @@ namespace rt_meshtool {
 		result.m_app = root["app"].m_text;
 		result.m_name = root["name"].m_text;
 		result.m_version = game["version"].m_text;
-		result.m_index_sha256 = game["index_sha256"].m_text;
 		result.m_character_id = character["id"].m_text;
 		result.m_character = character["name"].m_text;
 		result.m_outfit_id = character["outfit_id"].m_text;
 		result.m_outfit = character["outfit"].m_text;
 
-		const auto& edition = game["edition"].m_text;
-		result.m_edition = edition == "china" ? game_edition::china : game_edition::global;
-		if ((edition != "china" && edition != "global") || !is_id(result.m_character_id) || !is_id(result.m_outfit_id))
+		if (format == known_format) {
+			result.m_game_id = game_id::genshin;
+			result.m_index_sha256 = game["index_sha256"].m_text;
+			const auto& edition = game["edition"].m_text;
+			result.m_edition = edition == "china" ? game_edition::china : game_edition::global;
+			if (edition != "china" && edition != "global")
+				return std::nullopt;
+			if (game["id"].m_text == "silver_palace" || root["parts"].m_kind != s_json::kind::nothing)
+				return std::nullopt;
+		} else {
+			result.m_game_id = game_id::silver_palace;
+			result.m_build_fingerprint = game["build_fingerprint"].m_text;
+			const auto& id_text = game["id"].m_text;
+			if (id_text != "silver_palace")
+				return std::nullopt;
+			if (!is_hash(result.m_build_fingerprint, 40))
+				return std::nullopt;
+			const auto& edition = game["edition"].m_text;
+			if (!edition.empty())
+				return std::nullopt;
+			if (character["prefab_hashes"].m_kind != s_json::kind::nothing)
+				return std::nullopt;
+			if (root["bundles"].m_kind != s_json::kind::nothing)
+				return std::nullopt;
+			if (game["index_sha256"].m_kind != s_json::kind::nothing)
+				return std::nullopt;
+		}
+		if (!is_id(result.m_character_id) || !is_id(result.m_outfit_id))
 			return std::nullopt;
 		for (const auto* const shown : { &result.m_app, &result.m_name, &result.m_version, &result.m_character, &result.m_outfit })
 			if (!is_shown_text(*shown))
@@ -142,16 +219,27 @@ namespace rt_meshtool {
 			if (!is_shown_text(result.m_variants.back().first) || !is_shown_text(result.m_variants.back().second))
 				return std::nullopt;
 		}
-		const auto& hashes = character["prefab_hashes"].m_list;
-		if (!is_hash(result.m_index_sha256, 64) || hashes.size() > most_prefabs)
+		if (format == known_format && !is_hash(result.m_index_sha256, 64))
 			return std::nullopt;
-		for (const auto& hash : hashes) {
-			if (!is_hash(hash.m_text, 16))
+		if (format == known_format) {
+			const auto& hashes = character["prefab_hashes"].m_list;
+			if (hashes.size() > most_prefabs)
 				return std::nullopt;
-			std::from_chars(hash.m_text.data(), hash.m_text.data() + hash.m_text.size(), result.m_prefab_hashes.emplace_back(), 16);
+			for (const auto& hash : hashes) {
+				if (!is_hash(hash.m_text, 16))
+					return std::nullopt;
+				std::from_chars(hash.m_text.data(), hash.m_text.data() + hash.m_text.size(), result.m_prefab_hashes.emplace_back(), 16);
+			}
 		}
-		if (!read_files(root["files"], result.m_files) || !read_bundles(root["bundles"], result.m_files, result.m_bundles))
+		if (!read_files(root["files"], result.m_files))
 			return std::nullopt;
+		if (format == known_format) {
+			if (!read_bundles(root["bundles"], result.m_files, result.m_bundles) || !result.m_parts.empty())
+				return std::nullopt;
+		} else {
+			if (!read_parts(root["parts"], result.m_files, result.m_parts) || !result.m_bundles.empty())
+				return std::nullopt;
+		}
 		return result;
 	}
 
@@ -177,24 +265,44 @@ namespace rt_meshtool {
 				text += (text.empty() ? "\n\t\t{ " : ",\n\t\t{ ") + write(item) + " }";
 			return text.empty() ? "[]" : "[" + text + "\n\t]";
 		};
-		std::string text = "{\n\t\"format\": " + std::to_string(known_format);
-		text += ",\n\t" + member("app", manifest.m_app) + ",\n\t" + member("name", manifest.m_name);
-		text += ",\n\t\"game\": { " + member("edition", manifest.m_edition == game_edition::china ? "china" : "global") + ", " + member("version", manifest.m_version) + ", " +
-			member("index_sha256", manifest.m_index_sha256) + " }";
-		text += ",\n\t\"character\": { " + member("id", manifest.m_character_id) + ", " + member("name", manifest.m_character) + ", " +
-			member("outfit_id", manifest.m_outfit_id) + ", " + member("outfit", manifest.m_outfit) +
-			", \"prefab_hashes\": " + joined(manifest.m_prefab_hashes, [](uint64_t hash) { return json_text(hash_text(hash)); }) + " }";
+		const auto number = [](std::string_view name, uint64_t value) { return json_text(name) + ": " + std::to_string(value); };
+		std::string text;
+		if (manifest.m_game_id == game_id::genshin) {
+			text = "{\n\t\"format\": " + std::to_string(known_format);
+			text += ",\n\t" + member("app", manifest.m_app) + ",\n\t" + member("name", manifest.m_name);
+			text += ",\n\t\"game\": { " + member("edition", manifest.m_edition == game_edition::china ? "china" : "global") + ", " + member("version", manifest.m_version) + ", " +
+				member("index_sha256", manifest.m_index_sha256) + " }";
+		} else {
+			text = "{\n\t\"format\": " + std::to_string(known_format_sp);
+			text += ",\n\t" + member("app", manifest.m_app) + ",\n\t" + member("name", manifest.m_name);
+			text += ",\n\t\"game\": { " + member("id", "silver_palace") + ", " + member("version", manifest.m_version) + ", " +
+				member("build_fingerprint", manifest.m_build_fingerprint) + " }";
+		}
+		if (manifest.m_game_id == game_id::genshin) {
+			text += ",\n\t\"character\": { " + member("id", manifest.m_character_id) + ", " + member("name", manifest.m_character) + ", " +
+				member("outfit_id", manifest.m_outfit_id) + ", " + member("outfit", manifest.m_outfit) +
+				", \"prefab_hashes\": " + joined(manifest.m_prefab_hashes, [](uint64_t hash) { return json_text(hash_text(hash)); }) + " }";
+		} else {
+			text += ",\n\t\"character\": { " + member("id", manifest.m_character_id) + ", " + member("name", manifest.m_character) + ", " +
+				member("outfit_id", manifest.m_outfit_id) + ", " + member("outfit", manifest.m_outfit) + " }";
+		}
 		text += ",\n\t\"variants\": " + list(manifest.m_variants, [&](const auto& variant) { return member("name", variant.first) + ", " + member("option", variant.second); });
 		text += ",\n\t\"files\": " + list(manifest.m_files, [&](const s_manifest_file& file) {
 			return member("name", file.m_name) + ", \"bytes\": " + std::to_string(file.m_bytes) + ", " + member("sha256", file.m_sha256);
 		});
-		const auto number = [](std::string_view name, uint64_t value) { return json_text(name) + ": " + std::to_string(value); };
-		text += ",\n\t\"bundles\": " + list(manifest.m_bundles, [&](const s_manifest_bundle& bundle) {
-			return number("id", bundle.m_id) + ", " + member("role", bundle.m_role) + ", " + number("offset", bundle.m_offset) + ", " + number("bytes", bundle.m_bytes) + ", " +
-				number("first_read", bundle.m_first_read) + ", \"game_row\": { " + number("block", bundle.m_game_block) + ", " + number("offset", bundle.m_game_offset) + ", " +
-				number("first_read", bundle.m_game_first_read) + " }, \"needs\": " + joined(bundle.m_needs, [](uint32_t need) { return std::to_string(need); }) +
-				(bundle.m_alternative_of != 0 ? ", " + number("alternative_of", bundle.m_alternative_of) : "");
-		});
+		if (manifest.m_game_id == game_id::genshin) {
+			text += ",\n\t\"bundles\": " + list(manifest.m_bundles, [&](const s_manifest_bundle& bundle) {
+				return number("id", bundle.m_id) + ", " + member("role", bundle.m_role) + ", " + number("offset", bundle.m_offset) + ", " + number("bytes", bundle.m_bytes) + ", " +
+					number("first_read", bundle.m_first_read) + ", \"game_row\": { " + number("block", bundle.m_game_block) + ", " + number("offset", bundle.m_game_offset) + ", " +
+					number("first_read", bundle.m_game_first_read) + " }, \"needs\": " + joined(bundle.m_needs, [](uint32_t need) { return std::to_string(need); }) +
+					(bundle.m_alternative_of != 0 ? ", " + number("alternative_of", bundle.m_alternative_of) : "");
+			});
+		} else {
+			text += ",\n\t\"parts\": " + list(manifest.m_parts, [&](const s_manifest_part& part) {
+				return member("name", part.m_name) + ", " + member("file", part.m_file) + ", " + member("asset_path", part.m_asset_path) +
+					(part.m_skeleton.empty() ? "" : ", " + member("skeleton", part.m_skeleton));
+			});
+		}
 		return text + "\n}\n";
 	}
 }

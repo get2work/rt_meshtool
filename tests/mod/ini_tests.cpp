@@ -2,6 +2,7 @@
 #include "core/mod/ini.h"
 
 #include <cmath>
+#include <string>
 
 #include "mod/made_mod.h"
 #include "test.h"
@@ -86,6 +87,34 @@ TEST(ini_conditions) {
 	CHECK(!evaluate(std::string(100'000, '('), variables, error));
 	CHECK(!evaluate(std::string(100'000, '!') + "1", variables, error));
 	CHECK((variables_in("$Skirt == 1 && !$top_2 $") == std::vector<std::string>{ "$Skirt", "$top_2" }));
+}
+
+TEST(ini_filter_values) {
+	const ini_variables variables{ { "ps-t0", 675101. }, { "ps-t1", 675103. }, { "ps-t127", 0. }, { "$offset", 2. } };
+	std::string error;
+	CHECK(evaluate("Ps-T0", variables, error) == 675101.);
+	CHECK(evaluate("ps-t0 == 675101 || ps-t1 == 675103", variables, error) == 1.);
+	CHECK(evaluate("ps-t0 == 0 || PS-t1 == 675103", variables, error) == 1.);
+	CHECK(evaluate("ps-t0 == 0 || ps-t1 == 0", variables, error) == 0.);
+	CHECK(evaluate("PS-T127 == 0 && ps-t1-$Offset==ps-t0", variables, error) == 1.);
+	CHECK((variables_in("ps-t1-$Offset==ps-t0") == std::vector<std::string>{ "$Offset" }));
+}
+
+TEST(ini_filter_unknown) {
+	const ini_variables variables{ { "ps-t0", 675101. } };
+	for (const char* const each : { "PS-T1 == 0", "ps-t0 == 675101 || ps-t1 == 675103" }) {
+		std::string error;
+		CHECK(!evaluate(each, variables, error) && error.find("ps-t1") != error.npos);
+	}
+}
+
+TEST(ini_filter_bad_tokens) {
+	const auto overflow = "ps-t" + std::to_string(1ULL << 32);
+	for (const char* const each : { "ps-t", "ps-t-1", "ps-t+1", "ps-t 1", "ps-t01", "ps-t128", overflow.c_str(), "ps-t1x", "ps-t1_", "ps-t1.0", "ps-t1e2", "vs-t1", "xps-t1" }) {
+		const ini_variables variables{ { "ps-t0", 1. }, { "ps-t1", 1. }, { each, 1. } };
+		std::string error;
+		CHECK(!evaluate(each, variables, error) && !error.empty());
+	}
 }
 
 TEST(ini_text) {

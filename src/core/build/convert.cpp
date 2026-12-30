@@ -41,7 +41,8 @@ namespace rt_meshtool {
 			const s_renderer* m_renderer = nullptr;
 			uint32_t m_bundle = 0;
 			std::vector<s_level> m_levels; // the mesh itself, then those for a larger distance
-			std::vector<s_material> m_materials; // one for each sub-mesh
+			std::vector<s_material> m_materials; // one for each original sub-mesh
+			std::vector<uint32_t> m_slots; // original material of each piece until the textures are packed
 			s_drawn_mesh m_drawn;
 		};
 
@@ -189,13 +190,16 @@ namespace rt_meshtool {
 				return parse_mesh(object->m_data);
 			};
 			const auto own = load(target.m_renderer->m_mesh.m_id);
-			const auto& name = m_mod.m_meshes[i].m_name;
+			auto& replacement = m_mod.m_meshes[i];
+			const auto& name = replacement.m_name;
 			if (!own.m_shape_vertices.empty()) {
 				// a mod's buffers hold no expressions, the character could not blink any more
 				m_mod.m_warnings.push_back(not_supported(name, "the new " + target.m_renderer->m_name + " is left out, the game's has expressions that the mod does not bring", false));
 				continue;
 			}
-			if (m_mod.m_meshes[i].m_game_triangles && !take_game_triangles(own, m_mod.m_meshes[i])) {
+			if (replacement.needs_game_triangles() && !take_game_triangles(own, replacement)) {
+				if (replacement.m_keep_unmatched)
+					throw s_refused{ not_supported(name, "the mod's mesh does not fit the parts it keeps from the game") };
 				m_mod.m_warnings.push_back(not_supported(name, name + " stays the game's, the mod has new vertices for it but no triangles, and those of the game do not fit", false));
 				continue;
 			}
@@ -214,7 +218,7 @@ namespace rt_meshtool {
 			}
 			require_data(target.m_materials.size() == own.m_sub_meshes.size(), "a mesh has not one material for each part");
 
-			auto drawn = drawn_mesh(m_mod.m_meshes[i], first_indices(own), problem);
+			auto drawn = drawn_parts(replacement, first_indices(own), target.m_slots, problem);
 			if (!drawn)
 				throw s_refused{ problem };
 			target.m_drawn = std::move(*drawn);
@@ -330,18 +334,22 @@ namespace rt_meshtool {
 		// parts that have the same textures in the game, in the order they are drawn
 		std::vector<std::vector<size_t>> alike;
 		for (size_t target = 0; target < m_targets.size(); ++target) {
-			const auto& materials = m_targets[target].m_materials;
-			for (uint32_t i = 0; i < materials.size(); ++i) {
-				if (m_targets[target].m_drawn.m_sub_meshes[i].m_indices.empty())
+			const auto& mesh = m_targets[target];
+			const auto& pieces = mesh.m_drawn.m_sub_meshes;
+			require_data(mesh.m_slots.size() == pieces.size(), "a drawn part has no material slot");
+			for (uint32_t i = 0; i < pieces.size(); ++i) {
+				require_data(mesh.m_slots[i] < mesh.m_materials.size(), "a drawn part has no material");
+				if (pieces[i].m_indices.empty())
 					continue;
+				const auto& material = mesh.m_materials[mesh.m_slots[i]];
 				const auto group = std::find_if(alike.begin(), alike.end(), [&](const std::vector<size_t>& each) {
-					return std::all_of(carried_textures.begin(), carried_textures.end(), [&](texture_kind kind) { return texture_of(*m_parts[each[0]].m_material, kind) == texture_of(materials[i], kind); });
+					return std::all_of(carried_textures.begin(), carried_textures.end(), [&](texture_kind kind) { return texture_of(*m_parts[each[0]].m_material, kind) == texture_of(material, kind); });
 				});
 				if (group == alike.end())
 					alike.push_back({ m_parts.size() });
 				else
 					group->push_back(m_parts.size());
-				m_parts.push_back({ target, i, &materials[i] });
+				m_parts.push_back({ target, i, &material });
 			}
 		}
 		m_brought.resize(m_parts.size());
@@ -366,6 +374,10 @@ namespace rt_meshtool {
 		}
 		for (const auto& [bundle, number] : m_whole_pictures)
 			add_texture(bundle, m_pictures[number - 1]);
+
+		// every layout still addresses the separate pieces
+		for (auto& target : m_targets)
+			join_parts(target.m_drawn, target.m_slots);
 	}
 
 	// the first level, of a size that the game should have
@@ -452,6 +464,8 @@ namespace rt_meshtool {
 		if (group.size() != 2)
 			return false;
 		const auto &first = m_parts[group[0]], &second = m_parts[group[1]];
+		if (first.m_material == second.m_material) // two draws of one original sub-mesh can share vertices
+			return false;
 		const auto& material = *first.m_material;
 		if (first.m_mesh != second.m_mesh || material.m_normal_map || second.m_material->m_normal_map || material.m_diffuse != second.m_material->m_diffuse || material.m_light_map != second.m_material->m_light_map)
 			return false;
@@ -700,8 +714,14 @@ namespace rt_meshtool {
 		const auto variants = inspect_mod(m_request.m_mod).m_variants;
 		for (size_t i = 0; i < variants.size(); ++i) {
 			const uint32_t option = m_request.m_options.empty() ? variants[i].m_default : i < m_request.m_options.size() ? m_request.m_options[i] : ~0u;
-			if (option >= variants[i].m_options.size())
+			const size_t distance = variants[i].m_parent_distance;
+			if (option >= variants[i].m_options.size() || distance > i)
 				throw s_refused{ { problem_kind::internal, {}, 0, "an option that the mod does not have was chosen" } };
+			if (distance) {
+				const size_t parent = i - distance;
+				if (!variants[i].applies_to(m_request.m_options.empty() ? variants[parent].m_default : m_request.m_options[parent]))
+					continue;
+			}
 			manifest.m_variants.emplace_back(variants[i].m_name, variants[i].m_options[option]);
 		}
 		const auto block = m_block.take();

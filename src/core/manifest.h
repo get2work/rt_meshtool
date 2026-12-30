@@ -37,6 +37,18 @@ namespace rt_meshtool {
 	};
 
 	/*
+	* @brief One part of a Silver Palace converted model: a named piece of the character (a mesh, a texture set, ...).
+	* Its artifact is one of m_files, which carries the bytes and the sha256. A later backend maps these parts onto
+	* the game's containers and chunks; until then a part only describes what there is and where the game expects it.
+	*/
+	struct s_manifest_part {
+		std::string m_name;       // a-z, 0-9 and _ only, unique within the manifest
+		std::string m_file;       // the name of the artifact in m_files, unique within the parts
+		std::string m_asset_path; // the virtual path of the asset in the game: plain names with '/' between them
+		std::string m_skeleton;   // optional: the skeleton this part binds to, a-z, 0-9 and _
+	};
+
+	/*
 	* @brief A converted model:
 	* { "format": 3, "app": "0.1.0", "name": "To show", "game": { "edition": "global", "version": "1.2.3", "index_sha256": ".." },
 	*   "character": { "id": "abc", "name": "Abc", "outfit_id": "default", "outfit": "Default", "prefab_hashes": ["0123.."] },
@@ -45,19 +57,31 @@ namespace rt_meshtool {
 	*   "bundles": [ { "id": 1, "role": "mesh", "offset": 0, "bytes": 1, "first_read": 1,
 	*                  "game_row": { "block": 1, "offset": 0, "first_read": 1 }, "needs": [2] } ] }
 	* It holds no path of this PC and no name of a file of the mod. What else is in it is ignored.
+	*
+	* Silver Palace uses format 4 instead: it names the game id, replaces index_sha256 with a build_fingerprint
+	* (of the game build the parts were made against) and lists parts instead of bundles:
+	* { "format": 4, "app": "0.2.0", "name": "To show", "game": { "id": "silver_palace", "version": "0.8.1", "build_fingerprint": ".." },
+	*   "character": { "id": "abc", "name": "Abc", "outfit_id": "default", "outfit": "Default" },
+	*   "variants": [ { "name": "Jacket", "option": "On" } ],
+	*   "files": [ { "name": "model.blk", "bytes": 1, "sha256": ".." } ],
+	*   "parts": [ { "name": "body", "file": "model.blk", "asset_path": "Characters/abc/Body.uasset", "skeleton": "abc_skel" } ] }
+	* A manifest of one game never parses as the other's: the format and the game id must agree.
 	*/
 	struct s_manifest {
 		std::string m_app;
 		std::string m_name;
+		game_id m_game_id = game_id::genshin; // which game this manifest is for; format 3 is always genshin, format 4 names it
 		game_edition m_edition = game_edition::global;
 		std::string m_version;
-		std::string m_index_sha256;
+		std::string m_index_sha256;       // genshin only
+		std::string m_build_fingerprint;  // silver_palace only: 40 small hex digits
 		std::string m_character_id, m_character;
 		std::string m_outfit_id, m_outfit;
 		std::vector<uint64_t> m_prefab_hashes;
 		std::vector<std::pair<std::string, std::string>> m_variants; // name and chosen option
 		std::vector<s_manifest_file> m_files; // all but the manifest itself
-		std::vector<s_manifest_bundle> m_bundles;
+		std::vector<s_manifest_bundle> m_bundles; // genshin only
+		std::vector<s_manifest_part> m_parts;     // silver_palace only
 	};
 
 	bool is_id(std::string_view text);         // a-z, 0-9 and _ only, not empty

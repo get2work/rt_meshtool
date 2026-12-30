@@ -88,14 +88,14 @@ namespace rt_meshtool {
 						files.emplace(*bundle, parse_serialized_file(m_game->load(*bundle).m_files.at(0).m_data));
 					const auto* const object = files.at(*bundle).find(replaced.m_renderer->m_mesh.m_id);
 					require_data(object, "a mesh is not where the prefab says");
-					const auto own = parse_mesh(object->m_data);
+					auto own = parse_mesh(object->m_data);
 					if (!own.m_shape_vertices.empty()) {
 						m_warnings.push_back({ problem_kind::not_supported, wanted[i].m_name, 0, "the new " + replaced.m_renderer->m_name + " is left out, the game's has expressions that the mod does not bring", false });
 						continue;
 					}
 					replaced.m_first_indices = first_indices(own);
-					if (mod.m_meshes[i].m_game_triangles)
-						replaced.m_own = own;
+					if (mod.m_meshes[i].needs_game_triangles())
+						replaced.m_own = std::move(own);
 					for (const auto& material : replaced.m_renderer->m_materials) {
 						const auto source = m_prefab.bundle_of(material);
 						require_data(source.has_value(), "a material is not where the prefab says");
@@ -302,26 +302,38 @@ namespace rt_meshtool {
 						return bundle && bundle == m_face_bundle && !mod->m_face_diffuse.empty() ? mod_picture(mod->m_face_diffuse) : game_picture(bundle);
 					};
 
-					std::vector<std::optional<s_drawn_mesh>> drawn_meshes;
-					std::vector<const s_drawn_mesh*> meshes;
+					std::vector<std::optional<s_drawn_mesh>> drawn_meshes(m_replaced.size());
+					std::vector<const s_drawn_mesh*> meshes(m_replaced.size());
+					std::vector<std::vector<s_material>> expanded(m_replaced.size());
 					std::vector<s_sharing_part> parts;
 					std::vector<fs::path> files;
-					drawn_meshes.reserve(m_replaced.size());
-					for (const auto& replaced : m_replaced) {
+					for (size_t index = 0; index < m_replaced.size(); ++index) {
+						const auto& replaced = m_replaced[index];
 						const auto mesh = std::ranges::find(mod->m_meshes, replaced.m_name, &s_mod_mesh::m_name);
-						auto& drawn = drawn_meshes.emplace_back();
-						if (mesh != mod->m_meshes.end() && mesh->m_game_triangles && !(replaced.m_own && take_game_triangles(*replaced.m_own, *mesh))) {
+						if (mesh == mod->m_meshes.end())
+							continue;
+						if (mesh->needs_game_triangles() && !(replaced.m_own && take_game_triangles(*replaced.m_own, *mesh))) {
+							if (mesh->m_keep_unmatched)
+								throw s_refused{ { problem_kind::not_supported, mesh->m_name, 0, "the mod's mesh does not fit the parts it keeps from the game" } };
 							mod->m_warnings.push_back({ problem_kind::not_supported, mesh->m_name, 0, mesh->m_name + " stays the game's, the mod has new vertices for it but no triangles, and those of the game do not fit", false });
-						} else if (mesh != mod->m_meshes.end()) {
-							drawn = drawn_mesh(*mesh, replaced.m_first_indices, problem);
-							if (!drawn)
-								throw s_refused{ problem };
+							continue;
 						}
-						meshes.push_back(drawn ? &*drawn : nullptr);
-						for (uint32_t i = 0; drawn && i < drawn->m_sub_meshes.size() && i < replaced.m_materials.size(); ++i) {
+						require_data(replaced.m_materials.size() == replaced.m_first_indices.size(), "a mesh has not one material for each part");
+						std::vector<uint32_t> slots;
+						auto& drawn = drawn_meshes[index];
+						drawn = drawn_parts(*mesh, replaced.m_first_indices, slots, problem);
+						if (!drawn)
+							throw s_refused{ problem };
+						meshes[index] = &*drawn;
+						require_data(slots.size() == drawn->m_sub_meshes.size(), "a drawn part has no material slot");
+						expanded[index].reserve(slots.size());
+						for (uint32_t i = 0; i < slots.size(); ++i) {
+							require_data(slots[i] < replaced.m_materials.size(), "a drawn part has no material");
+							const auto& material = replaced.m_materials[slots[i]];
+							expanded[index].push_back(material);
 							if (drawn->m_sub_meshes[i].m_indices.empty())
 								continue;
-							s_sharing_part part{ meshes.size() - 1, i, &replaced.m_materials[i] };
+							s_sharing_part part{ index, i, &material };
 							for (size_t kind = 0; kind < carried_textures.size(); ++kind)
 								if (texture_of(*part.m_material, carried_textures[kind]))
 									part.m_pictures[kind] = picture_number(drawn->m_sub_meshes[i].m_textures[static_cast<size_t>(carried_textures[kind])], files);
@@ -329,10 +341,12 @@ namespace rt_meshtool {
 						}
 					}
 					const size_t face = picture_number(mod->m_face_diffuse, files);
+					// check that the pictures fit, but draw from their files with the original coordinates
 					auto notes = share(parts, meshes, files, face, cancel);
 					for (const auto& renderer : m_prefab.m_renderers) {
 						const auto replaced = std::ranges::find(m_replaced, &renderer, &s_replaced::m_renderer);
-						if (replaced == m_replaced.end() || !drawn_meshes[static_cast<size_t>(replaced - m_replaced.begin())]) {
+						const size_t index = static_cast<size_t>(replaced - m_replaced.begin());
+						if (replaced == m_replaced.end() || !meshes[index]) {
 							if (!renderer.m_shown)
 								continue;
 							if (const auto* const shape = game_shape_of(renderer)) {
@@ -342,8 +356,8 @@ namespace rt_meshtool {
 							}
 							continue;
 						}
-						const auto& drawn = drawn_meshes[static_cast<size_t>(replaced - m_replaced.begin())];
-						auto& shape = own.emplace_back(mod_shape(*drawn, replaced->m_materials));
+						const auto* const drawn = meshes[index];
+						auto& shape = own.emplace_back(mod_shape(*drawn, expanded[index]));
 						size_t piece = 0;
 						for (const auto& sub_mesh : drawn->m_sub_meshes) {
 							if (sub_mesh.m_indices.empty())

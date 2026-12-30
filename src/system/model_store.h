@@ -31,7 +31,7 @@ namespace rt_meshtool {
 	* @brief Deletes the files that the manifest names, all or none of them, then the manifest, then the folder if nothing else is in it.
 	* @return refused: it is not a model of ours any more, or a link leads out of the folder.
 	*/
-	store_result remove_model(const std::filesystem::path& models, const std::filesystem::path& folder, std::chrono::milliseconds patience = usual_patience);
+	store_result remove_model(const std::filesystem::path& models, const std::filesystem::path& folder, std::chrono::milliseconds patience = usual_patience, game_id id = game_id::genshin);
 
 	struct s_model_place {
 		std::filesystem::path m_folder;
@@ -41,7 +41,7 @@ namespace rt_meshtool {
 	/*
 	* @brief Where a model of this name belongs. Folder names have only a-z, 0-9 and _, the script can open no others.
 	*/
-	s_model_place find_place(const std::filesystem::path& models, std::string_view character_id, std::string_view name);
+	s_model_place find_place(const std::filesystem::path& models, std::string_view character_id, std::string_view name, game_id id = game_id::genshin);
 
 	std::filesystem::path make_work_folder(const std::filesystem::path& models); // empty and new. an empty path: not possible
 
@@ -54,11 +54,11 @@ namespace rt_meshtool {
 	* @param work - a complete model from make_work_folder. It stays where it is unless the result is done.
 	* @brief Moves it to its place. A model that is there already is only removed after that worked.
 	*/
-	store_result place_model(const std::filesystem::path& models, const std::filesystem::path& work, const std::filesystem::path& place, std::chrono::milliseconds patience = usual_patience);
+	store_result place_model(const std::filesystem::path& models, const std::filesystem::path& work, const std::filesystem::path& place, std::chrono::milliseconds patience = usual_patience, game_id id = game_id::genshin);
 
 	/*
 	* @brief Clears up after a program that was ended in the middle: puts a model back that was about to be replaced, or removes it if
-	* the new one is there, and drops work folders older than a day.
+	* the new one is there, and drops identified work folders of this title older than a day.
 	*/
-	void tidy_models(const std::filesystem::path& models);
+	void tidy_models(const std::filesystem::path& models, game_id id = game_id::genshin);
 }

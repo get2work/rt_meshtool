@@ -100,5 +100,35 @@ int main() {
 	mod.m_variants.pop_back();
 	check(!linked_options(saved, mod));
 	std::puts("PASS old model: matching saved choices without positional or ambiguous guesses");
+
+	mod.m_variants = {
+		{ "Wardrobe", { "Day", "Swim", "Formal" } },
+		{ "Belt", { "On", "Off" }, 1, 1, 0b011 },
+		{ "Jacket", { "On", "Off" }, 0, 2, 0b100 },
+		{ "Hair", { "Short", "Long" } }
+	};
+	saved.m_variants = { { "Jacket", "Off" }, { "Hair", "Long" }, { "Wardrobe", "Formal" } };
+	const auto formal = linked_options(saved, mod);
+	check(formal && *formal == std::vector<int>({ 2, 1, 1, 1 }));
+	saved.m_variants.emplace_back("Belt", "On");
+	check(!linked_options(saved, mod));
+	saved.m_variants.back() = { "Unknown", "On" };
+	check(!linked_options(saved, mod));
+	saved.m_variants.back() = { "Jacket", "On" };
+	check(!linked_options(saved, mod));
+
+	saved.m_variants = { { "Wardrobe", "Swim" }, { "Hair", "Short" } };
+	check(!linked_options(saved, mod));
+	saved.m_variants.back() = { "Belt", "On" };
+	check(!linked_options(saved, mod));
+	saved.m_variants.emplace_back("Hair", "Short");
+	const auto swim = linked_options(saved, mod);
+	check(swim && *swim == std::vector<int>({ 1, 0, 0, 0 }));
+	mod.m_variants[2].m_default = 2;
+	check(!linked_options(saved, mod));
+	mod.m_variants[2].m_default = 0;
+	mod.m_variants[2].m_parent_distance = 3;
+	check(!linked_options(saved, mod));
+	std::puts("PASS wardrobe: only applicable saved choices, hidden defaults and invalid links");
 	return 0;
 }

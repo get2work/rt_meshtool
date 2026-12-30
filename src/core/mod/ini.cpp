@@ -303,13 +303,22 @@ namespace rt_meshtool {
 					++m_at;
 					return true;
 				}
-				if (letter == '$') {
-					const size_t start = m_at++;
+				const bool filter = (letter == 'p' || letter == 'P') && lower_case(m_text.substr(m_at, 4)) == "ps-t";
+				if (letter == '$' || filter) {
+					const size_t start = m_at;
+					const size_t prefix = filter ? 4 : 1;
+					m_at += prefix;
 					while (m_at < m_text.size() && is_name_letter(m_text[m_at]))
 						++m_at;
 					const auto name = lower_case(m_text.substr(start, m_at - start));
-					if (name.size() < 2)
+					if (name.size() == prefix)
 						return unreadable();
+					if (filter) {
+						const auto digits = std::string_view(name).substr(prefix);
+						const auto slot = whole_number_in(digits);
+						if (!slot || *slot > 127 || (digits.size() > 1 && digits.front() == '0'))
+							return unreadable();
+					}
 					const auto found = m_variables.find(name);
 					if (found == m_variables.end()) {
 						m_error = "the value of " + shortened(name) + " is not known here";

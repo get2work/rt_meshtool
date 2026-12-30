@@ -8,6 +8,7 @@
 #include <string>
 
 #include "core/mod/buffer_hash.h"
+#include "core/mod/mesh_reader.h"
 #include "core/mod/recognise.h"
 #include "mod/made_mod.h"
 #include "test.h"
@@ -106,6 +107,395 @@ TEST(mod_without_index_section) {
 	CHECK(refusal(work).m_detail.find("[TextureOverrideMadeEyesTexcoord]") != std::string::npos);
 	made::write(work / "made.ini", made::replaced(made::ini(), "[TextureOverrideMadeIB]", "[TextureOverrideMadeXB]"));
 	CHECK(refusal(work).m_detail.find("replaces triangles") != std::string::npos);
+}
+
+namespace {
+	// no TextureOverrideLayerBodyIB: each part names the game's index buffer itself
+	constexpr char layer_body[] = R"([TextureOverrideLayerBodyPosition]
+hash = 44444444
+vb0 = ResourceMadePosition
+$seen = 1
+[TextureOverrideLayerBodyBlend]
+hash = 55555555
+vb1 = ResourceMadeBlend
+handling = skip
+draw = 8, 0
+[TextureOverrideLayerBodyTexcoord]
+hash = 66666666
+vb1 = ResourceMadeTexcoord
+
+[TextureOverrideLayerBodyB]
+hash = abcdef02
+match_first_index = 12
+if $seen == 1
+	handling = skip
+	ib = ResourceMadeBodyIB
+	ps-t0 = ResourceMadeBodyDiffuse
+	drawindexed = 3, 0, 4
+endif
+
+[TextureOverrideLayerBodyD]
+hash = abcdef02
+match_first_index = 6
+if $seen == 1
+	handling = skip
+	ib = ResourceMadeHeadIB
+	ps-t0 = ResourceMadeHeadDiffuse
+	drawindexed = 6, 0, 0
+endif
+)";
+
+	std::string implicit_ini() {
+		const auto whole = made::ini();
+		return layer_body + whole.substr(whole.find("[ResourceMadePosition]"));
+	}
+}
+
+TEST(mod_implicit_parts) {
+	made::write_files(work);
+	// the same hash also runs effects on other ranges, without replacing their triangles
+	made::write(work / "made.ini", implicit_ini() +
+		"[TextureOverrideHeightBodyA]\nhash = abcdef02\nmatch_first_index = 0\n$height = 1\n"
+		"[TextureOverrideHeightBodyE]\nhash = abcdef02\nmatch_first_index = 30\n$height = 1\nif $height == 0\nhandling = skip\ndrawindexed = 3, 0, 0\nendif\n");
+	const s_replaced_mesh expected{ "LayerBody", { 0x44444444, 0x55555555, 0x66666666, 0xabcdef02 }, { 6, 12 } };
+	const auto info = inspect_mod(work);
+	CHECK(info.m_problems.empty() && info.m_meshes == std::vector{ expected });
+	const auto mod = read(work);
+	CHECK(mod && mod->m_meshes.size() == 1);
+	if (!mod || mod->m_meshes.size() != 1)
+		return;
+	const auto& mesh = mod->m_meshes[0];
+	CHECK(mesh.m_hashes == expected.m_hashes && mesh.m_keep_unmatched && !mesh.m_game_triangles && !mesh.m_hides_rest);
+	CHECK(mesh.m_parts.size() == 2);
+	if (mesh.m_parts.size() != 2)
+		return;
+	const auto& d = mesh.m_parts[0];
+	const auto& b = mesh.m_parts[1];
+	CHECK(d.m_first_index == 6 && d.m_drawn && (d.m_indices == std::vector<uint32_t>{ 0, 1, 2, 1, 3, 2 }));
+	CHECK(b.m_first_index == 12 && b.m_drawn && (b.m_indices == std::vector<uint32_t>{ 4, 5, 6 }));
+	s_problem problem;
+	const auto drawn = drawn_mesh(mesh, expected.m_first_indices, problem);
+	CHECK(drawn && drawn->m_positions.size() == 7 && drawn->m_sub_meshes.size() == 2 && drawn->m_sub_meshes[1].m_indices == b.m_indices);
+}
+
+TEST(mod_compare_toggle) {
+	made::write_files(work);
+	const auto compare = [&](std::string name, uint32_t active) {
+		const auto setting = "global persist $" + name + " = ";
+		const auto gate = "if $" + name + " == " + std::to_string(active);
+		const auto keys = "[Constants]\n" + setting + std::to_string(active) + "\nglobal persist $style = 1\n"
+			"[KeySwap]\nkey = 5\ntype = cycle\n$" + name + " = 0,1\n[KeyStyle]\nkey = 6\ntype = cycle\n$style = 0,1\n";
+		auto text = made::replaced(implicit_ini(), "vb0 = ResourceMadePosition\n$seen = 1", gate + "\nvb0 = ResourceMadePosition\nendif");
+		text = made::replaced(text, "vb1 = ResourceMadeBlend", gate + "\nvb1 = ResourceMadeBlend");
+		text = made::replaced(text, "draw = 8, 0", "draw = 8, 0\nendif");
+		text = made::replaced(text, "vb1 = ResourceMadeTexcoord", gate + "\nvb1 = ResourceMadeTexcoord\nendif");
+		text = made::replaced(text, "drawindexed = 3, 0, 4", "if $style == 0\n; Short\ndrawindexed = 3, 0, 4\nelse\n; Long\ndrawindexed = 3, 3, 4\nendif");
+		text = keys + made::replaced(text, "if $seen == 1", gate);
+		const auto partial = made::replaced(text, "if $seen == 1", "if 1");
+		text = made::replaced(text, "if $seen == 1", gate);
+		made::write(work / "made.ini", text);
+		s_mod_cache files;
+		for (s_mod_cache* cache : std::array<s_mod_cache*, 2>{ nullptr, &files }) {
+			const auto info = inspect_mod(work, cache);
+			CHECK(info.m_problems.empty() && info.m_variants.size() == 1);
+			CHECK(!info.m_variants.empty() && info.m_variants[0].m_name == "Style" && info.m_variants[0].m_default == 1 && (info.m_variants[0].m_options == std::vector<std::string>{ "Short", "Long" }));
+			const auto draw = [&](std::vector<uint32_t> options, std::vector<uint32_t> expected) {
+				s_problem problem;
+				const auto mod = read_mod(work, options, {}, problem, cache);
+				CHECK(mod && mod->m_meshes.size() == 1);
+				if (!mod || mod->m_meshes.size() != 1)
+					return;
+				const auto& parts = mod->m_meshes[0].m_parts;
+				CHECK(std::ranges::count_if(parts, &s_mod_part::m_drawn) == 2);
+				CHECK(std::ranges::any_of(parts, [&](const s_mod_part& part) { return part.m_drawn && part.m_first_index == 12 && part.m_indices == expected; }));
+			};
+			draw({ 0 }, { 4, 5, 6 });
+			draw({ 1 }, { 5, 7, 6 });
+			draw({}, { 5, 7, 6 });
+			s_problem stale;
+			CHECK(!read_mod(work, std::vector<uint32_t>{ active, 1 }, {}, stale, cache));
+		}
+
+		// a draw still active without its vertices is not a comparison with the original
+		made::write(work / "made.ini", partial);
+		const auto info = inspect_mod(work);
+		CHECK(info.m_problems.empty() && info.m_variants.size() == 2);
+		s_problem problem;
+		CHECK(!read_mod(work, std::vector<uint32_t>{ 1 - active, 1 }, {}, problem));
+		CHECK(problem.m_blocks && problem.m_line == line_of(partial, "[TextureOverrideLayerBodyPosition]") && problem.m_detail.find("sets no buffer with positions") != std::string::npos);
+
+		made::write(work / "made.ini", made::replaced(text, setting + std::to_string(active), setting + std::to_string(1 - active)));
+		const auto first = refusal(work);
+		problem = {};
+		CHECK(!read_mod(work, {}, {}, problem) && first.m_line == problem.m_line && first.m_detail == problem.m_detail);
+	};
+	compare("original", 1);
+	compare("swapvar", 0);
+}
+
+TEST(mod_implicit_partial_skip) {
+	made::write_files(work);
+	made::write(work / "made.ini", implicit_ini() +
+		"[TextureOverrideLayerBodyC]\nhash = abcdef02\nmatch_first_index = 9\nif $seen == 1\nhandling = skip\nendif\n"
+		"[TextureOverrideLayerBodyE]\nhash = abcdef02\nmatch_first_index = 15\nif $seen == 0\nhandling = skip\nendif\n");
+	const auto mod = read(work);
+	CHECK(mod && mod->m_meshes.size() == 1);
+	if (!mod || mod->m_meshes.size() != 1)
+		return;
+	const auto& mesh = mod->m_meshes[0];
+	CHECK(mesh.m_keep_unmatched && !mesh.m_game_triangles && !mesh.m_hides_rest);
+	// only the active skip contributes an empty part. the other keeps the original range
+	CHECK(mesh.m_parts.size() == 3 && mesh.m_parts[0].m_first_index == 6 && mesh.m_parts[2].m_first_index == 12);
+	CHECK(mesh.m_parts.size() == 3 && mesh.m_parts[1].m_first_index == 9 && mesh.m_parts[1].m_drawn && mesh.m_parts[1].m_indices.empty());
+}
+
+static std::string skirt_ini() {
+	return implicit_ini() + R"([Constants]
+global persist $skirt = 0
+[KeySkirt]
+key = 7
+type = cycle
+$skirt = 0,1
+[TextureOverrideLayerBodyC]
+hash = abcdef02
+match_first_index = 4398
+if $skirt == 0
+	handling = skip
+	drawindexed = 1629, 5364, 0
+	drawindexed = 675, 7959, 0
+endif
+)";
+}
+
+TEST(mod_slice_skirt) {
+	made::write_files(work);
+	const auto check_skirt = [&](const std::string& text, const std::vector<uint32_t>& firsts) {
+		made::write(work / "made.ini", text);
+		const auto info = inspect_mod(work);
+		CHECK(std::ranges::none_of(info.m_problems, &s_problem::m_blocks) && info.m_variants.size() == 1);
+		CHECK(info.m_meshes.size() == 1 && info.m_meshes[0].m_first_indices == firsts);
+		const auto mod = read(work);
+		CHECK(mod && mod->m_meshes.size() == 1);
+		if (!mod || mod->m_meshes.size() != 1)
+			return;
+		const auto& mesh = mod->m_meshes[0];
+		CHECK(mesh.m_keep_unmatched && !mesh.m_hides_rest && !mesh.m_game_triangles);
+		const auto& parts = mesh.m_parts;
+		CHECK(parts.size() == 3);
+		if (parts.size() != 3)
+			return;
+		CHECK(parts[0].m_first_index == 6 && parts[0].m_game_slices.empty() && (parts[0].m_indices == std::vector<uint32_t>{ 0, 1, 2, 1, 3, 2 }));
+		CHECK(parts[1].m_first_index == 12 && parts[1].m_game_slices.empty() && (parts[1].m_indices == std::vector<uint32_t>{ 4, 5, 6 }));
+		const auto& skirt = parts[2];
+		CHECK(skirt.m_first_index == 4398 && skirt.m_drawn && skirt.m_indices.empty() && skirt.m_textures == texture_files{});
+		CHECK((skirt.m_game_slices == std::vector<std::array<uint32_t, 2>>{ { 5364, 1629 }, { 7959, 675 } }));
+
+		// with the skirt visible there is no override, not even an empty one that would hide the range
+		const auto whole = read(work, { 1 });
+		CHECK(whole && whole->m_meshes.size() == 1 && whole->m_meshes[0].m_keep_unmatched && whole->m_meshes[0].m_parts.size() == 2);
+		if (whole && whole->m_meshes.size() == 1 && whole->m_meshes[0].m_parts.size() == 2)
+			for (size_t i = 0; i < 2; ++i)
+				CHECK(whole->m_meshes[0].m_parts[i].m_first_index == parts[i].m_first_index && whole->m_meshes[0].m_parts[i].m_indices == parts[i].m_indices);
+	};
+	check_skirt(skirt_ini(), { 6, 12, 4398 });
+	// auxiliary overrides do not identify the mesh, and a skip alone there is not a hidden part
+	check_skirt(made::replaced(skirt_ini(), "LayerBodyC]", "HeightBodyC]") +
+		"[TextureOverrideHeightBodyE]\nhash = abcdef02\nmatch_first_index = 8634\nhandling = skip\n", { 6, 12 });
+}
+
+TEST(mod_slice_refusals) {
+	made::write_files(work);
+	const auto refused = [&](const std::string& text, std::string_view draw) {
+		made::write(work / "made.ini", text);
+		const auto first = refusal(work);
+		CHECK(first.m_kind == problem_kind::not_supported && first.m_subject == "made.ini" && first.m_line == line_of(text, draw) && !first.m_detail.empty());
+		s_problem problem;
+		CHECK(!read_mod(work, {}, {}, problem) && problem.m_blocks && problem.m_kind == first.m_kind && problem.m_line == first.m_line && problem.m_detail == first.m_detail);
+	};
+	refused(skirt_ini() + "[TextureOverrideLayerBodyIB]\nhash = abcdef02\nhandling = skip\n", "drawindexed = 1629");
+	for (const char* const invalid : { "675, 7959, 1", "675, 4395, 0", "675, 7960, 0", "0, 7959, 0", "674, 7959, 0", "auto" })
+		refused(made::replaced(skirt_ini(), "675, 7959, 0", invalid), std::string("drawindexed = ") + invalid);
+}
+
+TEST(mod_implicit_filtered_skin) {
+	made::write_files(work);
+	auto text = made::replaced(implicit_ini(), "drawindexed = 3, 0, 4",
+		"run = CommandListSkin\ndrawindexed = 3, 0, 4\nrun = CommandListRestoreSkin\ndrawindexed = 3, 3, 4");
+	text += "[ResourceSavedSkin0]\n[CommandListSkin]\nResourceSavedSkin0 = ref ps-t0\nif ps-t0 == 12345\nps-t0 = ResourceMadeHeadDiffuse\nendif\n"
+		"[CommandListRestoreSkin]\nps-t0 = ResourceSavedSkin0\nResourceSavedSkin0 = null\n";
+	made::write(work / "made.ini", text);
+	const auto info = inspect_mod(work);
+	CHECK(!info.m_problems.empty() && std::ranges::none_of(info.m_problems, &s_problem::m_blocks));
+	const auto mod = read(work);
+	CHECK(mod && mod->m_meshes.size() == 1);
+	if (!mod || mod->m_meshes.size() != 1)
+		return;
+	CHECK(std::ranges::any_of(mod->m_warnings, [&](const s_problem& each) {
+		return !each.m_blocks && each.m_subject == "made.ini" && each.m_line == line_of(text, "if ps-t0") && !each.m_detail.empty();
+	}));
+	const auto& parts = mod->m_meshes[0].m_parts;
+	CHECK(parts.size() == 2 && parts[1].m_drawn && parts[1].m_textures[diffuse] == L"BodyDiffuse.dds");
+	CHECK(parts.size() == 2 && (parts[1].m_indices == std::vector<uint32_t>{ 4, 5, 6, 5, 7, 6 }));
+}
+
+TEST(mod_implicit_command_list) {
+	made::write_files(work);
+	auto text = made::replaced(implicit_ini(), "ib = ResourceMadeBodyIB", "run = CommandListBody");
+	text = made::replaced(text, "ib = ResourceMadeHeadIB", "run = CommandListHead");
+	text += "[TextureOverrideLayerBodyC]\nhash = abcdef02\nmatch_first_index = 12\nrun = CommandListBody\nps-t0 = ResourceMadeBodyDiffuse\ndrawindexed = 3, 3, 4\n"
+		"[CommandListBody]\nib = ResourceMadeBodyIB\n[CommandListHead]\nib = ResourceMadeHeadIB\n";
+	made::write(work / "made.ini", text);
+	const auto info = inspect_mod(work);
+	CHECK(info.m_problems.empty() && info.m_meshes.size() == 1 && (info.m_meshes[0].m_first_indices == std::vector<uint32_t>{ 6, 12 }));
+	const auto mod = read(work);
+	CHECK(mod && mod->m_meshes.size() == 1 && mod->m_meshes[0].m_parts.size() == 3);
+	if (!mod || mod->m_meshes.size() != 1 || mod->m_meshes[0].m_parts.size() != 3)
+		return;
+	const auto& parts = mod->m_meshes[0].m_parts;
+	CHECK(parts[1].m_drawn && parts[2].m_drawn && parts[1].m_first_index == 12 && parts[2].m_first_index == 12);
+	CHECK((parts[1].m_indices == std::vector<uint32_t>{ 4, 5, 6 }) && (parts[2].m_indices == std::vector<uint32_t>{ 5, 7, 6 }));
+}
+
+TEST(mod_implicit_mixed) {
+	made::write_files(work);
+	made::write(work / "made.ini", made::ini() + layer_body +
+		"[TextureOverrideLayerEyesPosition]\nhash = 77777777\nvb0 = ResourceMadePosition\n"
+		"[TextureOverrideLayerEyesBlend]\nhash = 88888888\nvb1 = ResourceMadeBlend\n"
+		"[TextureOverrideLayerEyesTexcoord]\nhash = 99999999\nvb1 = ResourceMadeTexcoord\n");
+	const auto info = inspect_mod(work);
+	CHECK(info.m_problems.empty());
+	CHECK((info.m_meshes == std::vector<s_replaced_mesh>{
+		{ "Made", { 0x11111111, 0x22222222, 0x33333333, 0xabcdef01 }, { 0, 6 } },
+		{ "LayerBody", { 0x44444444, 0x55555555, 0x66666666, 0xabcdef02 }, { 6, 12 } },
+		{ "LayerEyes", { 0x77777777, 0x88888888, 0x99999999, {} }, {} } }));
+	const auto mod = read(work);
+	CHECK(mod && mod->m_meshes.size() == 3);
+	if (!mod || mod->m_meshes.size() != 3)
+		return;
+	const auto& meshes = mod->m_meshes;
+	CHECK(!meshes[0].m_keep_unmatched && meshes[0].m_hides_rest && !meshes[0].m_game_triangles && meshes[0].m_parts.size() == 3 && meshes[0].m_parts[0].m_indices.size() == 6);
+	CHECK(meshes[1].m_keep_unmatched && !meshes[1].m_game_triangles && meshes[1].m_parts.size() == 2 && meshes[1].m_parts[1].m_indices.size() == 3);
+	CHECK(!meshes[2].m_keep_unmatched && meshes[2].m_game_triangles && meshes[2].m_parts.empty() && meshes[2].m_positions.size() == made::vertices);
+}
+
+TEST(mod_implicit_refusals) {
+	made::write_files(work);
+	const auto whole = implicit_ini();
+	const auto refused = [&](const std::string& text, std::string_view section) {
+		made::write(work / "made.ini", text);
+		const auto first = refusal(work);
+		CHECK(first.m_kind == problem_kind::not_supported && first.m_subject == "made.ini" && first.m_line == line_of(text, section) && !first.m_detail.empty());
+		s_problem problem;
+		CHECK(!read_mod(work, {}, {}, problem) && problem.m_kind == first.m_kind && problem.m_line == first.m_line && problem.m_detail == first.m_detail);
+	};
+	refused(made::replaced(whole, "hash = abcdef02\nmatch_first_index = 6", "hash = abcdef03\nmatch_first_index = 6"), "[TextureOverrideLayerBodyD]");
+	refused(whole + "[TextureOverrideOtherBodyA]\nhash = abcdef02\nmatch_first_index = 0\nib = ResourceMadeHeadIB\n", "[TextureOverrideOtherBodyA]");
+	refused(made::replaced(whole, "vb0 = ResourceMadePosition\n", ""), "[TextureOverrideLayerBodyB]");
+	refused(made::replaced(whole, "drawindexed = 3, 0, 4", "if ps-t0 == 12345\ndrawindexed = 3, 0, 4\nendif"), "if ps-t0");
+}
+
+TEST(mod_shader_draw_order) {
+	made::write_files(work);
+	made::write(work / "HeadDiffuse.dds", made::dds(4, 4, 99, made::bytes(16, 9)));
+	auto text = made::replaced(implicit_ini(), "drawindexed = 3, 0, 4", R"(ps-t1 = ResourceMadeBodyLightMap
+	drawindexed = 3, 0, 4
+	run = CommandListBind
+	drawindexed = 3, 3, 4
+	run = CommandListRestore
+	drawindexed = 3, 0, 2)");
+	text += R"([ResourceSaved]
+[CommandListBind]
+ResourceSaved = ref ps-t0
+if ps-t0 == 12345
+	ps-t0 = ResourceMadeBodyDiffuse
+else
+	ps-t0 = ResourceMadeHeadDiffuse
+endif
+[CommandListRestore]
+ps-t0 = ResourceSaved
+ResourceSaved = null
+)";
+	// an unknown filter takes the author's fallback, not the result of comparing zero
+	const auto check_draws = [&](const std::string& ini) {
+		made::write(work / "made.ini", ini);
+		const auto warned = [line = line_of(ini, "if ps-t0")](const s_problem& each) {
+			return !each.m_blocks && each.m_subject == "made.ini" && each.m_line == line && !each.m_detail.empty();
+		};
+		const auto info = inspect_mod(work);
+		CHECK(info.m_meshes.size() == 1 && std::ranges::none_of(info.m_problems, &s_problem::m_blocks) && std::ranges::any_of(info.m_problems, warned));
+		const auto mod = read(work);
+		CHECK(mod && mod->m_meshes.size() == 1 && std::ranges::any_of(mod->m_warnings, warned));
+		if (!mod || mod->m_meshes.size() != 1)
+			return;
+		const auto& parts = mod->m_meshes[0].m_parts;
+		CHECK(parts.size() == 4);
+		if (parts.size() != 4)
+			return;
+		for (size_t i = 1; i < 4; ++i)
+			CHECK(parts[i].m_drawn && parts[i].m_first_index == 12 && parts[i].m_textures[light_map] == L"BodyLightMap.dds");
+		CHECK(parts[1].m_textures[diffuse] == L"BodyDiffuse.dds" && (parts[1].m_indices == std::vector<uint32_t>{ 4, 5, 6 }));
+		CHECK(parts[2].m_textures[diffuse] == L"HeadDiffuse.dds" && (parts[2].m_indices == std::vector<uint32_t>{ 5, 7, 6 }));
+		CHECK(parts[3].m_textures[diffuse] == L"BodyDiffuse.dds" && (parts[3].m_indices == std::vector<uint32_t>{ 2, 3, 4 }));
+	};
+	check_draws(text);
+	check_draws(made::replaced(text, "ps-t0 == 12345", "ps-t0 != 123"));
+}
+
+TEST(mod_shader_filter_role) {
+	made::write_files(work);
+	made::write(work / "Plain.dds", made::dds(4, 4, 99, made::bytes(16, 7)));
+	auto text = made::replaced(implicit_ini(), "ps-t0 = ResourceMadeBodyDiffuse", "run = CommandListBind");
+	text += R"([TextureOverrideLayerIdentifyTallDiffuse]
+hash = 1234abcd
+filter_index = 12345
+[ResourcePlain]
+filename = Plain.dds
+[CommandListBind]
+if ps-t0 == 12345 || ps-t2 == 12345
+	if ps-t0 == 12345
+		ps-t0 = ResourcePlain
+	endif
+else
+	ps-t0 = ResourceMadeBodyLightMap
+	ps-t2 = ResourcePlain
+endif
+)";
+	// only a same-slot equality tells us what the otherwise unnamed texture replaces
+	const auto check_role = [&](const std::string& ini, const fs::path& expected) {
+		made::write(work / "made.ini", ini);
+		const auto mod = read(work);
+		CHECK(mod && mod->m_meshes.size() == 1 && mod->m_meshes[0].m_parts.size() == 2);
+		if (!mod || mod->m_meshes.size() != 1 || mod->m_meshes[0].m_parts.size() != 2)
+			return;
+		const auto& part = mod->m_meshes[0].m_parts[1];
+		CHECK(part.m_drawn && part.m_first_index == 12 && (part.m_indices == std::vector<uint32_t>{ 4, 5, 6 }));
+		CHECK(part.m_textures[light_map] == L"BodyLightMap.dds" && part.m_textures[diffuse] == expected);
+	};
+	check_role(text, L"Plain.dds");
+	check_role(made::replaced(text, "ps-t0 = ResourcePlain", "ps-t1 = ResourcePlain"), {});
+	check_role(made::replaced(text, "if ps-t0 == 12345\n", "if ps-t0 != 12345\n"), {});
+}
+
+TEST(mod_shader_known_filter) {
+	made::write_files(work);
+	const auto text = made::replaced(implicit_ini(), "ps-t0 = ResourceMadeBodyDiffuse",
+		"if ps-t0 == 12345\nps-t0 = ResourceMadeHeadDiffuse\nelse\nps-t0 = ResourceMadeBodyDiffuse\nendif");
+	const fs::path file = "made.ini";
+	s_problem problem;
+	const auto ini = parse_ini(text, "made.ini", problem);
+	CHECK(ini);
+	if (!ini)
+		return;
+	for (const double filter : { 12345., 123. }) {
+		c_mesh_reader reader(work, file, *ini, { { "ps-t0", filter } }, problem);
+		s_mod mod;
+		CHECK(reader.read({}, mod.m_meshes, mod.m_warnings) && mod.m_warnings.empty());
+		CHECK(mod.m_meshes.size() == 1 && mod.m_meshes[0].m_parts.size() == 2);
+		if (mod.m_meshes.size() != 1 || mod.m_meshes[0].m_parts.size() != 2)
+			continue;
+		const auto& part = mod.m_meshes[0].m_parts[1];
+		CHECK(part.m_drawn && part.m_first_index == 12 && part.m_textures[diffuse] == (filter == 12345. ? L"HeadDiffuse.dds" : L"BodyDiffuse.dds"));
+	}
 }
 
 TEST(mod_drawn_mesh) {

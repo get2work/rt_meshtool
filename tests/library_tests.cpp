@@ -82,6 +82,41 @@ static const s_json* item_named(const s_json& json, const std::string& name) {
 	return nullptr;
 }
 
+TEST(sp_library_excluded_from_genshin) {
+	const auto models = models_folder(work);
+	put_model(models, "somebody", "kept", "GI", { 0xaaaa });
+	const auto folder = models / "hero" / "foreign";
+	fs::create_directories(folder);
+	s_manifest manifest;
+	manifest.m_game_id = game_id::silver_palace;
+	manifest.m_app = "0.2.0";
+	manifest.m_name = "Foreign";
+	manifest.m_version = "0.8.1";
+	manifest.m_build_fingerprint = std::string(40, 'c');
+	manifest.m_character_id = "hero";
+	manifest.m_character = "Hero";
+	manifest.m_outfit_id = "default";
+	manifest.m_outfit = "Default";
+	manifest.m_files = { { "model.blk", 3, sha256(bytes_of("SP!")) } };
+	manifest.m_parts = { { "body", "model.blk", "Characters/hero/Body.uasset", "hero_skel" } };
+	const auto text = manifest_text(manifest);
+	std::ofstream(folder / manifest_name, std::ios::binary) << text;
+	std::ofstream(folder / model_name, std::ios::binary) << "SP!";
+
+	// even a foreign model.blk must be excluded before counting bytes against the limit
+	auto request = request_for(work);
+	request.m_max_bytes = library_host_bytes + 2;
+	const auto result = rebuild_library(request, {}, {});
+	CHECK(result.m_status == convert_status::done && result.m_bytes == request.m_max_bytes);
+	CHECK(result.m_problems.size() == 1 && !result.m_problems[0].m_blocks && result.m_problems[0].m_subject == "foreign");
+	const auto live = models / "_live";
+	const auto index = parse_json(read_file(live / "library.json", 1 << 20).value_or(""));
+	CHECK(index && (*index)["models"].m_list.size() == 1 && item_named(*index, "kept"));
+	const auto block = read_file(live / result.m_file, library_host_bytes + 2);
+	CHECK(block && block->size() == library_host_bytes + 2 && block->ends_with("GI"));
+	CHECK(read_file(folder / manifest_name, 1 << 20) == text && read_file(folder / model_name, 3) == "SP!");
+}
+
 TEST(library_optional_preview) {
 	const auto models = models_folder(work);
 	const std::string preview = "preview";

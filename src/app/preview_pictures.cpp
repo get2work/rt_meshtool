@@ -10,10 +10,7 @@ using namespace rt_meshtool;
 static constexpr size_t most_images = 48; // of one mod. images and fonts share 254 places
 
 c_preview_pictures::c_preview_pictures(fgui::c_renderer& renderer, open_preview_function* open, std::function<void()> wake)
-		: m_renderer(renderer), m_open(open), m_wake(std::move(wake)) {
-	if (m_open)
-		m_thread = std::jthread([this](std::stop_token stop) { work(stop); });
-}
+		: m_renderer(renderer), m_open(open), m_wake(std::move(wake)) {}
 
 c_preview_pictures::~c_preview_pictures() {
 	// in this order: the worker looks at the first under the lock before it starts a picture
@@ -46,19 +43,24 @@ void c_preview_pictures::forget_large() {
 
 void c_preview_pictures::begin_frame(const std::filesystem::path& mod, const std::filesystem::path& game, uint32_t serial, std::shared_ptr<void> keep,
 		const c_preview_pictures* linked) {
+	const auto open = m_open && linked && linked->available() ? linked->m_wanted.m_open : m_open;
+	begin_source(open, mod, game, serial, std::move(keep));
+}
+
+void c_preview_pictures::begin_source(open_preview_function* open, const std::filesystem::path& mod, const std::filesystem::path& game,
+		uint32_t serial, std::shared_ptr<void> keep) {
 	++m_frame;
 	m_asked.clear();
 	m_turn.reset();
-	if (!m_open)
-		return;
-	const auto open = linked && linked->available() ? linked->m_open : m_open;
+	if (open && !m_thread.joinable())
+		m_thread = std::jthread([this](std::stop_token stop) { work(stop); });
 	if (serial != m_serial || mod != m_mod || game != m_game || open != m_wanted.m_open) {
 		m_serial = serial;
 		m_mod = mod;
 		m_game = game;
 		forget_all();
 		const std::lock_guard guard(m_lock);
-		m_wanted = { mod, game, m_wanted.m_revision + 1, open, mod.empty() ? nullptr : std::move(keep), {}, {} };
+		m_wanted = { mod, game, m_wanted.m_revision + 1, open, !open || mod.empty() ? nullptr : std::move(keep), {}, {} };
 		m_done.clear();
 		m_ready.reset();
 		m_stop_drawing.request_stop();
@@ -78,6 +80,8 @@ c_preview_pictures::s_shown c_preview_pictures::upload(const s_preview& preview)
 	shown.m_failed = !shown.m_image;
 	if (shown.m_failed)
 		shown.m_text = preview.m_problems.empty() || preview.m_problems[0].m_text.empty() ? "There is no picture of this." : preview.m_problems[0].m_text;
+	else
+		shown.m_text = preview.m_partial_warning;
 	return shown;
 }
 
@@ -194,6 +198,8 @@ c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& opti
 			m_renderer.unload_image(m_large.m_image);
 		m_large = std::move(shown);
 		m_pixels = std::move(preview);
+	} else {
+		m_large.m_text = std::move(preview.m_partial_warning);
 	}
 	m_last = std::move(completed->m_job);
 	m_retry.reset();
@@ -201,7 +207,7 @@ c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& opti
 }
 
 void c_preview_pictures::end_frame() {
-	if (!m_open)
+	if (!available())
 		return;
 	const std::lock_guard guard(m_lock);
 	const auto asked = [&](const s_job& job) {

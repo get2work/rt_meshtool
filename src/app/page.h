@@ -14,6 +14,11 @@
 #include "app/widgets.h"
 #include "session/status.h"
 
+inline const rt_meshtool::s_game* page_game(const rt_meshtool::s_status& status) {
+	const auto index = static_cast<size_t>(status.m_game);
+	return index < status.m_games.size() ? &status.m_games[index] : nullptr;
+}
+
 struct s_preview_turn {
 	using clock = std::chrono::steady_clock;
 	float m_yaw = 0.f, m_pitch = 0.f;
@@ -92,20 +97,36 @@ struct s_preview_turn {
 // Names are all an old conversion recorded. Do not infer an option from its position or the current form.
 inline std::optional<std::vector<int>> linked_options(const rt_meshtool::s_manifest& saved, const rt_meshtool::s_inspection& mod) {
 	if (mod.m_character_id.empty() || mod.m_character_id != saved.m_character_id || mod.m_outfit_id.empty() ||
-		mod.m_outfit_id != saved.m_outfit_id || mod.m_variants.size() != saved.m_variants.size())
+		mod.m_outfit_id != saved.m_outfit_id || saved.m_variants.size() > mod.m_variants.size())
 		return {};
 	std::vector<int> options;
+	options.reserve(mod.m_variants.size());
+	std::vector<bool> matched(saved.m_variants.size());
 	for (const auto& variant : mod.m_variants) {
-		const auto same = [&](const auto& entry) { return entry.first == variant.m_name; };
-		if (variant.m_name.empty() || std::count_if(saved.m_variants.begin(), saved.m_variants.end(), same) != 1 ||
-			std::count_if(mod.m_variants.begin(), mod.m_variants.end(), [&](const auto& other) { return other.m_name == variant.m_name; }) != 1)
+		const size_t distance = variant.m_parent_distance;
+		if (distance > options.size())
 			return {};
-		const auto& name = std::find_if(saved.m_variants.begin(), saved.m_variants.end(), same)->second;
 		const auto& values = variant.m_options;
+		if (distance && !variant.applies_to(static_cast<uint32_t>(options[options.size() - distance]))) {
+			if (variant.m_default >= values.size())
+				return {};
+			options.push_back(static_cast<int>(variant.m_default));
+			continue;
+		}
+		const auto entry = std::find_if(saved.m_variants.begin(), saved.m_variants.end(), [&](const auto& each) { return each.first == variant.m_name; });
+		if (variant.m_name.empty() || entry == saved.m_variants.end())
+			return {};
+		const auto index = static_cast<size_t>(entry - saved.m_variants.begin());
+		if (matched[index])
+			return {};
+		matched[index] = true;
+		const auto& name = entry->second;
 		if (name.empty() || std::count(values.begin(), values.end(), name) != 1)
 			return {};
 		options.push_back(static_cast<int>(std::find(values.begin(), values.end(), name) - values.begin()));
 	}
+	if (std::find(matched.begin(), matched.end(), false) != matched.end())
+		return {};
 	return options;
 }
 
@@ -149,6 +170,7 @@ private:
 	void draw_viewer();
 	void draw_preview(s_preview_turn& turn, c_preview_pictures* source, const std::vector<int>& options, std::string_view note = {});
 	bool interactive() const;
+	bool silver_palace() const { return m_game && m_game->m_id == rt_meshtool::game_id::silver_palace; }
 	static uint64_t revision(const rt_meshtool::s_model& model);
 	void draw_convert();
 	void draw_models();
@@ -168,6 +190,7 @@ private:
 	fgui::c_ui_context* m_ui = nullptr;
 	c_widgets* m_widgets = nullptr;
 	const rt_meshtool::s_status* m_status = nullptr;
+	const rt_meshtool::s_game* m_game = nullptr;
 	rt_meshtool::s_form* m_form = nullptr;
 	rt_meshtool::s_action m_answer;
 

@@ -17,8 +17,9 @@ namespace rt_meshtool {
 	std::vector<uint32_t> first_indices(const s_mesh& mesh); // where each sub-mesh starts in the index buffer
 
 	/*
-	* @param mesh - with m_game_triangles. Its parts become those of the game's mesh, without textures.
-	* @return False if they do not fit its vertices: the mesh has to stay the game's.
+	* @param mesh - with m_game_triangles or m_keep_unmatched. Only the latter keeps the mod's replacements and hidden ranges.
+	* @brief Resolves original slices in draw order, fills missing ranges from the game and repairs vertices using all parts.
+	* @return False without changing mesh if the parts or vertices do not fit.
 	*/
 	bool take_game_triangles(const s_mesh& original, s_mod_mesh& mesh);
 

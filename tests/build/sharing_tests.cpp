@@ -2,6 +2,7 @@
 #include "test.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "core/build/guard.h"
 #include "core/build/sharing.h"
@@ -96,6 +97,79 @@ TEST(sharing_layouts) {
 	made.m_parts = { { 0, 0, nullptr, { 4, 0, 0 } }, { 0, 0, nullptr, { 5, 0, 0 } } };
 	layout = made.lay_out_all(mesh);
 	CHECK(layout && layout->m_textures.size() == 3);
+}
+
+TEST(sharing_shader_draws_in_one_range) {
+	s_mod_mesh mesh;
+	mesh.m_uv_sets = 1;
+	// all three triangles use the same patch of their picture
+	mesh.m_uvs = { { .25f, .25f }, { .75f, .25f }, { .25f, .75f }, { .75f, .25f }, { .25f, .75f } };
+	for (const auto& uv : mesh.m_uvs)
+		mesh.m_positions.push_back({ { uv[0], uv[1], static_cast<float>(mesh.m_positions.size()) }, {}, {} });
+	mesh.m_blends.resize(mesh.m_positions.size());
+	mesh.m_colors.resize(mesh.m_positions.size());
+	mesh.m_parts = { { "Hidden", 0, {}, {} }, { "Body", 3, { 0, 1, 2 }, { "A.dds" } }, { "Body", 3, { 0, 2, 3 }, { "B.dds" } }, { "Body", 3, { 0, 3, 4 }, { "A.dds" } } };
+	const uint32_t first_indices[]{ 0, 3 };
+	const std::vector<s_material> materials{ material(1, {}), material(2, {}) };
+	std::vector<uint32_t> slots;
+	s_problem problem;
+	auto drawn = drawn_parts(mesh, first_indices, slots, problem);
+	const std::vector<uint32_t> expected{ 0, 1, 1, 1 };
+	CHECK(drawn && drawn->m_sub_meshes.size() == expected.size() && slots == expected);
+	if (!drawn || drawn->m_sub_meshes.size() != expected.size() || slots != expected)
+		return;
+	CHECK(drawn->m_sub_meshes[0].m_indices.empty());
+	std::vector<s_sharing_part> parts;
+	for (uint32_t i = 1; i < 4; ++i) {
+		const auto& sub_mesh = drawn->m_sub_meshes[i];
+		CHECK(sub_mesh.m_textures == mesh.m_parts[i].m_textures && sub_mesh.m_indices == mesh.m_parts[i].m_indices);
+		parts.push_back({ 0, i, &materials.at(slots[i]), { sub_mesh.m_textures[0] == "A.dds" ? 1u : 2u } });
+	}
+
+	const auto groups = sharing_groups(parts);
+	CHECK(groups.size() == 1 && want_different_pictures(parts, groups[0]));
+	const s_drawn_mesh* const before[]{ &*drawn };
+	const auto layout = lay_out(parts, groups.at(0), before, {}, {}, [](uint32_t, size_t) { return s_pack_source{ 32, 32 }; }, {}, problem);
+	CHECK(layout && layout->m_sources.size() == 2 && layout->m_textures.size() == 1 && layout->m_textures[0].m_bundle == 2);
+	if (!layout || layout->m_textures.size() != 1)
+		return;
+	const auto flat = [](std::array<uint8_t, 4> color) {
+		return s_texture{ 32, 32, true, { encode_bc7({ 32, 32, std::vector<std::array<uint8_t, 4>>(32 * 32, color) }, {}, 1) } };
+	};
+	const auto red = flat({ 250, 0, 0, 255 }), blue = flat({ 0, 0, 250, 255 });
+	std::vector<const s_texture*> pictures;
+	for (const auto& source : layout->m_sources)
+		pictures.push_back(source.m_pictures[0] == 1 ? &red : &blue);
+	const auto texture = packed_texture(layout->m_packing, pictures, layout->m_textures[0].m_shift, {});
+	CHECK(texture && texture->m_levels.size() == 1);
+	if (!texture || texture->m_levels.empty())
+		return;
+	const auto image = decode_bc7(texture->m_levels[0], texture->m_width, texture->m_height);
+
+	s_drawn_mesh* const meshes[]{ &*drawn };
+	apply_packing(layout->m_packing, meshes, layout->m_parts);
+	join_parts(*drawn, slots);
+	CHECK(drawn->m_sub_meshes.size() == materials.size() && drawn->m_sub_meshes[0].m_indices.empty());
+	const auto& indices = drawn->m_sub_meshes.at(1).m_indices;
+	CHECK(indices.size() == 9 && drawn->m_positions.size() > mesh.m_positions.size());
+	if (indices.size() != 9)
+		return;
+	CHECK(indices[0] != indices[3] && indices[2] != indices[4] && indices[5] != indices[7] && indices[3] != indices[6]);
+	for (size_t triangle = 0; triangle < 3; ++triangle) {
+		std::array<double, 2> center{};
+		for (size_t k = 0; k < 3; ++k) {
+			const auto index = indices[triangle * 3 + k];
+			CHECK(drawn->m_positions.at(index).m_position == mesh.m_positions[mesh.m_parts[triangle + 1].m_indices[k]].m_position);
+			for (size_t axis = 0; axis < 2; ++axis)
+				center[axis] += drawn->m_uvs.at(index)[axis] / 3.;
+		}
+		CHECK(std::isfinite(center[0]) && std::isfinite(center[1]));
+		if (!std::isfinite(center[0]) || !std::isfinite(center[1]))
+			continue;
+		const auto wrap = [](double at, uint32_t side) { return static_cast<size_t>((at - std::floor(at)) * side); };
+		const auto& pixel = image.m_pixels.at(wrap(center[1], image.m_height) * image.m_width + wrap(center[0], image.m_width));
+		CHECK(triangle == 1 ? pixel[2] > 240 && pixel[0] < 12 : pixel[0] > 240 && pixel[2] < 12);
+	}
 }
 
 // the face's texture is replaced for all that use it, and a part of the mod wants another picture there

@@ -30,6 +30,7 @@ namespace rt_meshtool {
 
 		static bool replaces_a_mesh(const s_ini& ini);
 		std::optional<std::vector<s_replaced_mesh>> describe(); // reads no buffers
+		bool bypasses_meshes(); // all replacement sections leave the game's geometry alone
 		bool read(std::stop_token cancel, std::vector<s_mod_mesh>& meshes, std::vector<s_problem>& warnings); // false: refused or cancelled
 
 		static bool is_face_section(std::string_view lower_name);
@@ -40,17 +41,27 @@ namespace rt_meshtool {
 			std::string m_value;
 			uint32_t m_line = 0;
 		};
+		struct s_binding {
+			texture_kind m_kind = texture_kind::count;
+			std::filesystem::path m_file;
+			uint64_t m_step = 0;
+		};
 		struct s_state {
 			std::optional<s_place> m_positions, m_blends, m_indices, m_draw;
-			texture_files m_textures;
+			std::map<std::string_view, s_binding> m_slots;
+			std::map<const s_ini_section*, s_binding> m_saved;
 			bool m_skips = false;
+
+			texture_files textures() const;
 		};
 		struct s_draw {
-			s_state m_state;
+			std::optional<s_place> m_indices;
+			texture_files m_textures;
 			std::string m_condition;
 			std::string m_range;
 			uint32_t m_line = 0;
 			bool m_on = true;
+			bool m_skipped_draw = false;
 		};
 		struct s_resource {
 			std::filesystem::path m_file;
@@ -65,10 +76,12 @@ namespace rt_meshtool {
 			const s_ini_section* m_texcoord = nullptr;
 			const s_ini_section* m_index = nullptr; // can be missing
 			std::vector<const s_ini_section*> m_parts;
+			std::vector<const s_ini_section*> m_auxiliary;
 		};
 
 		bool refuse(uint32_t line, std::string detail, problem_kind kind = problem_kind::not_supported);
 		bool find_components(std::vector<s_component>& components);
+		bool find_implicit_parts(std::string_view start, s_component& component);
 		bool sets(const std::vector<s_ini_item>& body, std::string_view key);
 		const std::set<const s_ini_section*>& lists_that_set(std::string_view key);
 		bool find_hash(const s_ini_section& section, std::optional<uint32_t>& hash);
@@ -85,7 +98,8 @@ namespace rt_meshtool {
 		bool read_buffer(const std::optional<s_place>& place, const s_ini_section& section, std::string_view what, std::span<const uint32_t> strides, std::vector<uint8_t>& bytes, uint32_t& stride);
 		bool read_vertices(const s_component& component, const s_state& position, s_mod_mesh& mesh);
 		bool check_vertices(const s_component& component, const s_mod_mesh& mesh);
-		bool read_parts(const s_ini_section& section, bool rest_is_hidden, s_mod_mesh& mesh);
+		bool read_parts(const s_ini_section& section, bool rest_is_hidden, s_mod_mesh& mesh, bool auxiliary = false);
+		bool read_game_slices(const s_ini_section& section, const s_state& state, const s_mod_part& base, s_mod_mesh& mesh);
 		bool read_indices(const s_draw& draw, uint32_t vertices, std::vector<uint32_t>& indices);
 
 		const std::filesystem::path& m_folder;
@@ -99,6 +113,8 @@ namespace rt_meshtool {
 		std::map<std::filesystem::path, std::vector<uint32_t>> m_index_files;
 		std::map<std::string, std::set<const s_ini_section*>, std::less<>> m_lists_that_set;
 		std::set<const s_ini_item*> m_known_ifs;
+		std::optional<std::map<const s_ini_item*, texture_kind>> m_filter_roles;
+		std::map<uint32_t, bool> m_unknown_filters; // line and whether there was a fallback
 		uint64_t m_steps = 0;
 		uint64_t m_loaded = 0;
 		uint64_t m_index_count = 0;

@@ -86,23 +86,97 @@ namespace rt_meshtool {
 		return streams.size() == 2 && streams[0].m_stride == 40 && streams[0].m_channels == first && streams[1].m_stride == 4 + 8 * size_t{ uv_sets } && streams[1].m_channels == second;
 	}
 
+	static bool resolve_slices(const s_mesh& original, const s_sub_mesh& range, s_mod_part& part) {
+		if (!part.m_indices.empty() || range.m_base_vertex)
+			return false;
+		const uint64_t end = uint64_t{ part.m_first_index } + range.m_index_count;
+		for (const auto& [first, count] : part.m_game_slices) {
+			if (!count || count % 3 || first < part.m_first_index || (first - part.m_first_index) % 3 || uint64_t{ first } + count > end)
+				return false;
+			if (first > 0xffffffff / original.index_size() || uint64_t{ first } + count > 0xffffffff || count > 0xffffffff - part.m_indices.size())
+				return false;
+			auto slice = range;
+			slice.m_first_byte = static_cast<uint32_t>(first * original.index_size());
+			slice.m_index_count = count;
+			try {
+				const auto indices = sub_mesh_indices(original, slice);
+				part.m_indices.insert(part.m_indices.end(), indices.begin(), indices.end());
+			} catch (const c_data_error&) {
+				return false;
+			}
+		}
+		part.m_game_slices.clear();
+		return true;
+	}
+
 	bool take_game_triangles(const s_mesh& original, s_mod_mesh& mesh) {
-		if (!has_layout(original, mesh.m_uv_sets) || original.m_compression)
+		if (mesh.m_game_triangles == mesh.m_keep_unmatched || mesh.m_hides_rest || mesh.m_positions.size() != mesh.m_blends.size())
+			return false;
+		if (original.m_compression || original.m_index_format > 1 || original.m_sub_meshes.empty() || !has_layout(original, mesh.m_uv_sets))
 			return false;
 		for (const auto& blend : mesh.m_blends)
 			for (size_t k = 0; k < 4; ++k)
 				if (blend.m_weights[k] > 0.f && static_cast<size_t>(blend.m_bones[k]) >= original.m_bone_hashes.size())
 					return false;
+
+		const auto fits = [&](std::span<const uint32_t> indices) {
+			return indices.size() % 3 == 0 && std::ranges::all_of(indices, [&](uint32_t index) { return index < mesh.m_positions.size(); });
+		};
+		s_mod_mesh staged;
+		std::span<const s_mod_part> parts;
+		if (mesh.m_keep_unmatched)
+			parts = mesh.m_parts;
+		else if (std::ranges::any_of(mesh.m_parts, [](const s_mod_part& part) { return !part.m_game_slices.empty(); }))
+			return false;
 		const auto starts = first_indices(original);
-		std::vector<s_mod_part> parts;
+		uint64_t end = 0;
 		for (size_t i = 0; i < starts.size(); ++i) {
-			auto indices = sub_mesh_indices(original, original.m_sub_meshes[i]);
-			if (original.m_sub_meshes[i].m_topology != 0 || std::ranges::any_of(indices, [&](uint32_t index) { return index >= mesh.m_positions.size(); }))
+			const auto& range = original.m_sub_meshes[i];
+			if (range.m_topology != 0 || range.m_first_byte % original.index_size() || range.m_index_count % 3)
 				return false;
-			parts.push_back({ mesh.m_name, starts[i], std::move(indices), {}, {}, true });
+			if (mesh.m_keep_unmatched && (starts[i] < end || !range.m_index_count))
+				return false;
+			end = uint64_t{ starts[i] } + range.m_index_count;
+			if (end > original.m_indices.size() / original.index_size())
+				return false;
+
+			// an empty active part hides the range
+			const size_t before = staged.m_parts.size();
+			bool slices = false;
+			while (!parts.empty() && parts.front().m_first_index == starts[i]) {
+				const auto& part = parts.front();
+				if (part.m_drawn) {
+					if (staged.m_parts.size() != before && slices != !part.m_game_slices.empty())
+						return false;
+					slices = !part.m_game_slices.empty();
+					auto& copy = staged.m_parts.emplace_back(part);
+					if (slices && !resolve_slices(original, range, copy))
+						return false;
+					if (!fits(copy.m_indices))
+						return false;
+				}
+				parts = parts.subspan(1);
+			}
+			if (staged.m_parts.size() != before)
+				continue;
+			auto indices = sub_mesh_indices(original, range);
+			if (!fits(indices))
+				return false;
+			staged.m_parts.push_back({ mesh.m_name, starts[i], std::move(indices), {}, {}, true });
 		}
-		mesh.m_parts = std::move(parts);
-		return repair_vertices(mesh).has_value();
+		if (!parts.empty())
+			return false;
+
+		// repair can fail after changing normals and weights
+		staged.m_positions = mesh.m_positions;
+		staged.m_blends = mesh.m_blends;
+		if (!repair_vertices(staged))
+			return false;
+		mesh.m_all_hidden = mesh.m_keep_unmatched && std::ranges::all_of(staged.m_parts, [](const s_mod_part& part) { return part.m_indices.empty(); });
+		mesh.m_parts = std::move(staged.m_parts);
+		mesh.m_positions = std::move(staged.m_positions);
+		mesh.m_blends = std::move(staged.m_blends);
+		return true;
 	}
 
 	static std::vector<s_skin_weight> make_skin(std::span<const s_blend_vertex> blends, size_t bones) {
