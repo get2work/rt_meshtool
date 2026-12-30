@@ -108,8 +108,10 @@ static void test_reasons(const fs::path& work, const s_pretended_world& world) {
 	const auto& status = session.status();
 	if (status.m_scripts.m_state == folder_state::empty) {
 		CHECK(status.m_outside && status.m_convert_off == "Choose the scripts folder first");
+		session.choose_game(work / "game");
 		session.open_mod(world.m_mods / "Crimson Frost.zip");
 		CHECK(status.m_mod_state == mod_state::refused); // there is no place to extract it
+		CHECK(status.m_mod_message.m_text == "Choose the scripts folder first, then this zip again." && !session.busy());
 	}
 	session.drop({ world.m_scripts });
 	CHECK(status.m_scripts.m_state == folder_state::good && status.m_models.size() == 4);
@@ -117,6 +119,7 @@ static void test_reasons(const fs::path& work, const s_pretended_world& world) {
 	CHECK(status.m_game_state == game_state::wrong_folder);
 	session.choose_game(work / "game");
 	CHECK(status.m_game_state == game_state::found && status.m_games[status.m_game].m_folder == work / "game");
+	CHECK(!session.busy());
 
 	session.open_mod(world.m_mods / "nothing");
 	CHECK(status.m_mod_state == mod_state::refused);

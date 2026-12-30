@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.1.3 (released 2026-12-30)
+## 0.1.4 (released 2026-12-30)
+
+- Genshin Impact: browse Anastasya Layers v1.3 choices in tabs with thumbnails. The main preview takes priority while thumbnails load for smoother rotation.
+- Save wardrobe drafts, assign presets to multiple contexts and choose defaults. A shared preset needs only one converted model.
+- Choose **Edit** in **Converted models** to reopen a model or wardrobe with the original mod. Editing a preset preserves its ID and context assignments.
+- **Review & export** builds and checks the selected presets. Review warnings and library size before choosing **Publish wardrobe**, or go back without changing published models. Switching looks still requires a character reload.
+
+## 0.1.3 (source only, 2026-12-30)
 
 - Genshin Impact mods can now use part overrides without a separate index buffer (IB) section. Custom triangle ranges can share a mesh with the game's original ranges. Parts the mod leaves alone keep their original triangles.
 - When several draws in one range use different textures, Mesh Tool bakes them into one atlas. The usual size and tiling limits still apply. Different material maps cannot be packed together.
