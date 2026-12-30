@@ -94,10 +94,19 @@ namespace rt_meshtool {
 		bool needs_game_triangles() const { return m_game_triangles || m_keep_unmatched; }
 	};
 
+	// a separate game mesh for which the wardrobe only skips draws
+	struct s_attachment {
+		std::string m_name;
+		uint32_t m_hash = 0;
+		std::vector<uint32_t> m_first_indices; // ascending, even when all are visible
+		std::vector<uint32_t> m_hidden;        // the starts skipped with the chosen options
+	};
+
 	struct s_mod {
 		std::vector<s_mod_mesh> m_meshes;     // at least one
 		std::filesystem::path m_face_diffuse; // relative to the mod's folder. empty: the mod leaves the game's
 		std::vector<s_problem> m_warnings;
+		std::vector<s_attachment> m_attachments;
 	};
 
 	/*

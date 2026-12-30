@@ -8,6 +8,7 @@
 #include <system_error>
 #include <utility>
 
+#include "core/build/attachments.h"
 #include "core/build/figure.h"
 #include "core/build/guard.h"
 #include "core/build/model_search.h"
@@ -92,6 +93,7 @@ namespace rt_meshtool {
 			s_game_model m_model;
 			s_prefab m_prefab;
 			std::vector<s_target> m_targets;
+			std::vector<std::pair<s_attachment_binding, uint32_t>> m_attachments; // only those with hidden slots
 			std::vector<s_sharing_part> m_parts;       // all that are drawn
 			std::vector<picture_numbers> m_brought;    // for each part: as m_pictures, but copies of the game's have their number
 			std::vector<s_texture> m_pictures;         // number 1 is the first
@@ -226,6 +228,22 @@ namespace rt_meshtool {
 		}
 		if (m_targets.empty())
 			throw s_refused{ m_mod.m_warnings.back() };
+
+		for (auto& binding : bind_attachments(*m_game, m_prefab, m_mod, m_mod.m_warnings)) {
+			const uint32_t mask = hidden_slots(binding, m_mod);
+			if (!mask)
+				continue;
+			require_data(binding.m_renderer && std::ranges::find(binding.m_levels, binding.m_renderer->m_mesh.m_id) != binding.m_levels.end(), "the attachment has no base mesh");
+			// a level shared with another renderer would hide part of that renderer too
+			for (const auto& renderer : m_prefab.m_renderers) {
+				if (&renderer == binding.m_renderer || m_prefab.bundle_of(renderer.m_mesh) != binding.m_bundle)
+					continue;
+				for (const int64_t id : detail_levels(m_prefab, renderer.m_mesh))
+					if (std::ranges::find(binding.m_levels, id) != binding.m_levels.end())
+						throw s_refused{ not_supported(binding.m_name, "another part uses the same mesh as the attachment") };
+			}
+			m_attachments.emplace_back(std::move(binding), mask);
+		}
 	}
 
 	s_texture c_conversion::read_texture(const std::filesystem::path& file, bool srgb) {
@@ -518,26 +536,48 @@ namespace rt_meshtool {
 	}
 
 	void c_conversion::write_meshes() {
-		for (const auto& target : m_targets) {
-			if (m_replaced.contains(target.m_bundle))
-				continue;
-			auto content = m_game->load(target.m_bundle);
+		const auto write_bundle = [&](uint32_t bundle) {
+			if (m_replaced.contains(bundle))
+				return;
+			auto content = m_game->load(bundle);
 			auto file = parse_serialized_file(content.m_files.at(0).m_data);
-			auto& replaced = m_replaced[target.m_bundle];
-			for (const auto& other : m_targets) {
-				if (other.m_bundle != target.m_bundle)
+			auto& replaced = m_replaced[bundle];
+			const auto claim = [&](int64_t id) -> s_object& {
+				if (std::ranges::find(replaced, id) != replaced.end())
+					throw s_refused{ not_supported({}, "it replaces one mesh of the game twice") };
+				auto* const object = file.find(id);
+				require_data(object && file.class_of(*object) == class_id::mesh && std::ranges::count(file.m_objects, id, &s_object::m_id) == 1, "a mesh is missing or ambiguous");
+				replaced.push_back(id);
+				return *object;
+			};
+			for (const auto& target : m_targets) {
+				if (target.m_bundle != bundle)
 					continue;
-				for (const auto& level : other.m_levels) {
-					if (std::find(replaced.begin(), replaced.end(), level.m_id) != replaced.end())
-						throw s_refused{ not_supported({}, "it replaces one mesh of the game twice") };
-					file.find(level.m_id)->m_data = build_mesh(replace_geometry(level.m_mesh, other.m_drawn));
-					replaced.push_back(level.m_id);
+				for (const auto& level : target.m_levels) {
+					auto& object = claim(level.m_id);
+					object.m_data = build_mesh(replace_geometry(level.m_mesh, target.m_drawn));
+					report(convert_stage::building_model, 0.28f);
+				}
+			}
+			for (const auto& [binding, mask] : m_attachments) {
+				if (binding.m_bundle != bundle)
+					continue;
+				for (const int64_t id : binding.m_levels) {
+					auto& object = claim(id);
+					auto mesh = parse_mesh(object.m_data);
+					if (!hide_slots(mesh, mask))
+						throw s_refused{ not_supported(binding.m_name, "the attachment's triangles do not fit its slots") };
+					object.m_data = build_mesh(mesh);
 					report(convert_stage::building_model, 0.28f);
 				}
 			}
 			content.m_files[0].m_data = build_serialized_file(file);
-			pack(target.m_bundle, "mesh", content.m_container, content.m_files);
-		}
+			pack(bundle, "mesh", content.m_container, content.m_files);
+		};
+		for (const auto& target : m_targets)
+			write_bundle(target.m_bundle);
+		for (const auto& attachment : m_attachments)
+			write_bundle(attachment.first.m_bundle);
 	}
 
 	// The Traveler's element forms load the same body under another bundle id, with their own object ids and cab.
@@ -655,9 +695,14 @@ namespace rt_meshtool {
 			const auto target = std::find_if(m_targets.begin(), m_targets.end(), [&](const s_target& each) { return each.m_renderer == &renderer; });
 			if (target != m_targets.end())
 				shapes.push_back(mod_shape(target->m_drawn, target->m_materials));
-			else if (renderer.m_shown)
-				if (auto shape = game_shape(*m_game, m_prefab, renderer))
+			else if (renderer.m_shown) {
+				uint32_t hidden = 0;
+				for (const auto& [binding, mask] : m_attachments)
+					if (binding.m_renderer == &renderer)
+						hidden = mask;
+				if (auto shape = game_shape(*m_game, m_prefab, renderer, hidden))
 					shapes.push_back(std::move(*shape));
+			}
 		}
 		std::map<uint32_t, s_image> pictures;
 		std::vector<const s_figure_shape*> drawn;

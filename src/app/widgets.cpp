@@ -261,6 +261,7 @@ bool c_widgets::choice(c_ui_key key, int& index, const std::vector<std::string>&
 			const auto& text = items[static_cast<size_t>(i)];
 			s_ui_menu_item_desc entry;
 			entry.m_checked = i == index;
+			m_item = {}; // scrolled-out entries do not call the painter
 			if (m_ui->menu_item(i, is_plain(text) ? text : std::string_view(), entry).m_activated) {
 				changed = i != index;
 				index = i;
@@ -300,7 +301,8 @@ bool c_widgets::choice(c_ui_key key, int& index, const std::vector<std::string>&
 
 bool c_widgets::name_field(c_ui_key key, std::string& value, const s_ui_text_field_desc& desc) {
 	// not typed in, the field stays empty and the picture of the text lies over it
-	const bool covered = !m_typing_name && !is_plain(value);
+	const auto id = key.hash(0);
+	const bool covered = m_typing_name != id && !is_plain(value);
 	{
 		const auto off = m_ui->color(ui_color::text_disabled);
 		const auto primary = m_ui->override_color(ui_color::text_primary, covered ? invisible : m_ui->color(ui_color::text_primary));
@@ -309,11 +311,14 @@ bool c_widgets::name_field(c_ui_key key, std::string& value, const s_ui_text_fie
 		m_field = {};
 		m_ui->text_field(key, {}, value, desc);
 	}
-	m_typing_name = m_editing;
+	if (m_editing)
+		m_typing_name = id;
+	else if (m_typing_name == id)
+		m_typing_name = 0;
 	const auto item = inside(m_field, m_ui->metrics().m_control_padding);
-	if (covered && !m_typing_name && !m_field.empty())
+	if (covered && !m_editing && !m_field.empty())
 		draw_text(item, value);
-	return m_typing_name && !is_plain(value);
+	return m_editing && !is_plain(value);
 }
 
 void c_widgets::plate(const s_rectf& bounds, ui_color border, float width) {
@@ -364,6 +369,17 @@ bool c_widgets::card(c_ui_key key, const std::filesystem::path& file, const std:
 		m_ui->paint(ring);
 	}
 	return clicked;
+}
+
+void c_widgets::thumbnail(const s_ui_item& item, image_handle image, bool waiting, std::string_view why) {
+	const float border = m_ui->metrics().m_border;
+	plate(item.m_bounds, ui_color::border_control, border);
+	if (image)
+		image_in(item.m_bounds, image, border, item.m_enabled);
+	else
+		draw_text(item.m_bounds, waiting ? "Loading" : "No image", { .m_color = ui_color::text_secondary, .m_align = ui_align::center, .m_small = true });
+	if (!why.empty())
+		m_ui->tooltip(why);
 }
 
 static constexpr float card_name_gap = 3.f, card_inset = 4.f, check_inset = 5.f;

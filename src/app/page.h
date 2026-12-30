@@ -7,12 +7,15 @@
 #include <cmath>
 #include <optional>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "app/preview_pictures.h"
 #include "app/widgets.h"
 #include "session/status.h"
+#include "system/wardrobe_restore.h"
 
 inline const rt_meshtool::s_game* page_game(const rt_meshtool::s_status& status) {
 	const auto index = static_cast<size_t>(status.m_game);
@@ -30,10 +33,7 @@ struct s_preview_turn {
 	double m_elapsed = 0.; // negative during the pause after dragging
 
 	float resolution(float side, float scale) const {
-		// The software rasterizer takes sixteen samples per pixel. Refine at rest.
-		const bool turning = m_dragging ? !m_pan || m_playing : m_playing && m_elapsed >= 0.;
-		const float pixels = turning ? 320.f : 768.f;
-		return (std::min)(side * (std::max)(1.f, static_cast<float>(m_zoom) / 100.f), pixels / scale);
+		return (std::min)(side * (std::max)(1.f, static_cast<float>(m_zoom) / 100.f), 768.f / scale);
 	}
 
 	void zoom(int delta) {
@@ -94,42 +94,6 @@ struct s_preview_turn {
 	}
 };
 
-// Names are all an old conversion recorded. Do not infer an option from its position or the current form.
-inline std::optional<std::vector<int>> linked_options(const rt_meshtool::s_manifest& saved, const rt_meshtool::s_inspection& mod) {
-	if (mod.m_character_id.empty() || mod.m_character_id != saved.m_character_id || mod.m_outfit_id.empty() ||
-		mod.m_outfit_id != saved.m_outfit_id || saved.m_variants.size() > mod.m_variants.size())
-		return {};
-	std::vector<int> options;
-	options.reserve(mod.m_variants.size());
-	std::vector<bool> matched(saved.m_variants.size());
-	for (const auto& variant : mod.m_variants) {
-		const size_t distance = variant.m_parent_distance;
-		if (distance > options.size())
-			return {};
-		const auto& values = variant.m_options;
-		if (distance && !variant.applies_to(static_cast<uint32_t>(options[options.size() - distance]))) {
-			if (variant.m_default >= values.size())
-				return {};
-			options.push_back(static_cast<int>(variant.m_default));
-			continue;
-		}
-		const auto entry = std::find_if(saved.m_variants.begin(), saved.m_variants.end(), [&](const auto& each) { return each.first == variant.m_name; });
-		if (variant.m_name.empty() || entry == saved.m_variants.end())
-			return {};
-		const auto index = static_cast<size_t>(entry - saved.m_variants.begin());
-		if (matched[index])
-			return {};
-		matched[index] = true;
-		const auto& name = entry->second;
-		if (name.empty() || std::count(values.begin(), values.end(), name) != 1)
-			return {};
-		options.push_back(static_cast<int>(std::find(values.begin(), values.end(), name) - values.begin()));
-	}
-	if (std::find(matched.begin(), matched.end(), false) != matched.end())
-		return {};
-	return options;
-}
-
 /*
 * @brief The form and the full-window preview share one page. Neither owns the pictures.
 */
@@ -145,8 +109,8 @@ public:
 	void show_about() { m_wanted = dialog::about; }
 	void ask_remove(const rt_meshtool::s_model& model) {
 		m_wanted = dialog::remove;
-		m_removing = model.m_folder;
-		m_removing_revision = revision(model);
+		m_pending_model = model.m_folder;
+		m_pending_revision = revision(model);
 	}
 
 	void set_no_drop(bool no_drop) { m_no_drop = no_drop; } // the program runs as administrator
@@ -157,24 +121,41 @@ public:
 	float redraw_after() const { return m_turn_after.value_or(-1.f); } // seconds until the large preview turns on its own, negative: never
 
 private:
-	enum class dialog : uint8_t { none, about, replace, remove, close };
-	enum class viewer : uint8_t { none, mod, saved };
+	enum class dialog : uint8_t { none, about, replace, remove, close, source, remove_preset, publish, discard, discard_draft };
+	enum class page : uint8_t { home, group, model, preset, review, working };
+	enum class viewer : uint8_t { none, mod, preset, saved };
 
 	void draw_header();
-	void draw_folders();
+	void draw_editor();
+	void draw_content();
+	void draw_folders(bool compact);
 	void draw_mod();
 	void draw_drop_area();
+	void draw_source();
 	void draw_found_mod();
 	void draw_choices();
-	void draw_notes();
+	bool layered() const;
+	void draw_layers();
+	void draw_notes(std::span<const std::string> wardrobe = {});
+	void draw_wardrobe();
+	bool can_discard_draft() const;
+	bool source_available() const;
+	void draw_preset(size_t index, std::span<const std::string_view> defaults);
+	void draw_defaults();
+	void draw_default(const std::string& context);
+	void draw_wardrobe_review();
+	void draw_wardrobe_notes();
 	void draw_viewer();
 	void draw_preview(s_preview_turn& turn, c_preview_pictures* source, const std::vector<int>& options, std::string_view note = {});
 	bool interactive() const;
 	bool silver_palace() const { return m_game && m_game->m_id == rt_meshtool::game_id::silver_palace; }
 	static uint64_t revision(const rt_meshtool::s_model& model);
 	void draw_convert();
+	void draw_progress();
+	void draw_result();
 	void draw_models();
-	void draw_model(int index);
+	void draw_model(int index, bool grouped);
+	void edit_model(int index, const rt_meshtool::s_model_group* group = nullptr);
 
 	void draw_dialogs();
 	void draw_question(const std::string& text, const char* no, const char* yes, rt_meshtool::action answer_no, rt_meshtool::s_action answer_yes, bool suggest_no = false);
@@ -195,8 +176,16 @@ private:
 	rt_meshtool::s_action m_answer;
 
 	dialog m_wanted = dialog::none, m_open = dialog::none;
-	std::filesystem::path m_removing;
-	uint64_t m_removing_revision = 0;
+	std::filesystem::path m_pending_model;
+	std::string m_pending_group;
+	uint64_t m_pending_revision = 0;
+	bool m_wardrobe_open = false, m_had_presets = false;
+	page m_page = page::home;
+	bool m_reviewing = false;
+	bool m_had_warnings = false;
+	uint32_t m_warning_serial = 0;
+	std::string m_pending_preset, m_viewed_preset;
+	uint32_t m_pending_serial = 0, m_page_serial = 0, m_pending_page_serial = 0;
 	float m_game_room = 200.f; // for the text in the field of the game, as of the last frame
 	c_preview_pictures* m_previews = nullptr;
 	c_preview_pictures* m_saved = nullptr;
@@ -214,6 +203,7 @@ private:
 	bool m_no_drop = false;
 
 	// kept across Enlarge, Back and device changes
+	size_t m_layer_index = 0, m_layer_first = 0;
 	s_preview_turn m_turn;
 	std::optional<float> m_turn_after;
 };

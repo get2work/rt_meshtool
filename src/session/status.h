@@ -10,6 +10,8 @@
 #include "system/game_folder.h"
 #include "system/model_store.h"
 #include "system/scripts_folder.h"
+#include "system/wardrobe_export.h"
+#include "system/wardrobe_groups.h"
 
 // everything the page shows. it is only data: the page draws it and answers with an s_action
 namespace rt_meshtool {
@@ -48,6 +50,8 @@ namespace rt_meshtool {
 		failed
 	};
 
+	enum class wardrobe_step : uint8_t { none, preparing, publishing, complete };
+
 	struct s_model_row {
 		s_model m_model;
 		bool m_update = false;    // made for another version than the one installed
@@ -80,7 +84,19 @@ namespace rt_meshtool {
 		std::vector<std::string> m_notes; // what a finished conversion left out, a sentence each
 		bool m_ask_replace = false;
 
+		std::string m_editing_preset; // stable ID, independent of the row order
+		std::filesystem::path m_editing_model; // ordinary model folder, never a wardrobe preset
+		bool m_editing_group = false;
+		bool m_wardrobe_available = false;
+		bool m_draft_dirty = false;
+		wardrobe_step m_wardrobe_step = wardrobe_step::none;
+		bool m_wardrobe_review = false;
+		uint64_t m_wardrobe_bytes = 0;
+		std::vector<std::string> m_wardrobe_notes;
+		size_t m_wardrobe_removal_count = 0; // leading notes to keep visible during review
+
 		std::vector<s_model_row> m_models;
+		std::vector<s_model_group> m_model_groups;
 		s_message m_models_message;
 		bool m_remove_blocked = false; // the model that m_models_message is about can be tried again
 		s_message m_library_message; // the library that the script opens, after a conversion or a removal
@@ -92,7 +108,7 @@ namespace rt_meshtool {
 
 		// the folders, the mod and the list stay as they are meanwhile
 		bool locked() const {
-			return m_convert_state == convert_state::running || m_convert_state == convert_state::stopping ||
+			return m_wardrobe_review || m_convert_state == convert_state::running || m_convert_state == convert_state::stopping ||
 				m_convert_state == convert_state::saving || m_convert_state == convert_state::blocked;
 		}
 	};
@@ -102,6 +118,8 @@ namespace rt_meshtool {
 		int m_mod = -1; // of s_status::m_mods
 		std::string m_name;
 		std::vector<int> m_options; // one for each of s_inspection::m_variants
+		s_wardrobe_plan m_wardrobe;
+		std::string m_preset_name;
 	};
 
 	enum class action : uint8_t {
@@ -116,7 +134,12 @@ namespace rt_meshtool {
 		remove, convert_again, // m_index of s_status::m_models
 		remove_again,
 		toggle_update, // the check for updates checkbox
-		stop_and_close, stay
+		stop_and_close, stay,
+		preset_save, preset_update, preset_preview, preset_remove,
+		wardrobe_save, wardrobe_prepare, wardrobe_publish, wardrobe_discard,
+		preset_edit, edit_model, edit_model_folder, edit_model_zip, edit_apply, edit_cancel,
+		edit_group, edit_group_folder, edit_group_zip,
+		wardrobe_discard_draft
 	};
 
 	struct s_action {

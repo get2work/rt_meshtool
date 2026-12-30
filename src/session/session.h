@@ -51,6 +51,7 @@ namespace rt_meshtool {
 
 		void convert();              // asks first if there is a model of this name
 		void answer_replace(bool replace);
+		void wardrobe_action(action kind, int index = -1);
 		void save_again();
 		void cancel(); // the conversion, or the reading of a mod
 		void cancel_for_close(); // also discard updates and prevent restart while closing
@@ -58,6 +59,8 @@ namespace rt_meshtool {
 		void remove(int index);
 		void remove_again();
 		void convert_again(int index);
+		void edit_model(int index, const std::filesystem::path& source = {});
+		void edit_group(int index, const std::filesystem::path& source = {});
 
 		void refresh(); // the user was in another program meanwhile
 		void toggle_update(); // the check for updates checkbox
@@ -75,10 +78,26 @@ namespace rt_meshtool {
 		void refuse_mod(s_message message);
 		void read_mod(const std::filesystem::path& folder);
 		void take_inspection(const std::filesystem::path& folder, s_inspection inspection);
+		struct s_wardrobe_job;
+		void clear_wardrobe();
+		void load_wardrobe(std::string_view group = {});
+		bool dirty_wardrobe() const;
+		std::string save_draft(const s_wardrobe_plan& plan);
+		struct s_relink {
+			std::shared_ptr<const s_model> m_model;
+			std::string m_group;
+		};
+		void begin_edit(int index, const std::filesystem::path& source, std::string group);
+		void take_edit(s_relink link);
+		void finish_edit(bool restore);
+		void request_conversion();
+		void start_wardrobe(bool publish);
+		bool current_wardrobe(const s_wardrobe_job& job) const;
+		void discard_wardrobe(bool changed);
 		void start_conversion();
 		void end_conversion(const s_convert_result& result, store_result stored);
 		void start_removing(const std::filesystem::path& folder);
-		void start_library(); // rebuild the library the script opens, after a conversion or a removal
+		void start_library(bool removed = false); // rebuild the library the script opens, after a conversion or a removal
 		void drop_blocked();
 		void find_reason();
 		void read_waiting_mod();
@@ -118,6 +137,21 @@ namespace rt_meshtool {
 		std::string m_running_name;
 		std::vector<s_problem> m_left_out;         // the warnings of a conversion that is blocked
 		std::filesystem::path m_removing;
+		struct s_edit {
+			s_form m_before;
+			uint32_t m_serial;
+			std::shared_ptr<const s_model> m_model;
+			std::vector<int> m_confirmed;
+		};
+		std::optional<s_edit> m_edit;
+		std::optional<s_relink> m_relink; // awaiting inspection, possibly a choice of several mods
+		s_wardrobe_plan m_clean_wardrobe; // last loaded or saved, including unchecked presets
+		std::optional<s_wardrobe_plan> m_unsaved_export; // published but not saved as the clean draft
+		bool m_restore_failed = false;
+		bool m_recovered_wardrobe = false; // based on the catalog, not a saved draft
+		std::filesystem::path m_draft_root;
+		bool m_emptied_wardrobe = false; // removing the last preset can match a new, empty draft
+		std::shared_ptr<s_wardrobe_job> m_review;
 
 		struct s_source {
 			std::filesystem::path m_mod; // as the user chose it

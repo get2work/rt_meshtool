@@ -18,14 +18,14 @@
 #include "core/convert.h"
 
 /*
-* @brief One rotating picture and a cache of option cards, drawn on one worker.
+* @brief One rotating picture and a cache of option cards, each with its own lazy worker.
 * Belongs to one renderer and ends before it.
 */
 class c_preview_pictures {
 public:
 	/*
 	* @param open - null: there are no pictures.
-	* @param wake - from the worker, when a picture is done.
+	* @param wake - from either worker, one call at a time, when a picture is done.
 	*/
 	c_preview_pictures(fgui::c_renderer& renderer, rt_meshtool::open_preview_function* open, std::function<void()> wake);
 	~c_preview_pictures();
@@ -63,7 +63,7 @@ public:
 	s_shown get(const std::vector<int>& options, float side, float yaw, float pitch, bool request = true,
 		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
-	void end_frame(); // hands what was asked for to the worker
+	void end_frame(); // hands what was asked for to the workers
 	bool available() const { return m_wanted.m_open && !m_mod.empty(); }
 
 private:
@@ -89,7 +89,17 @@ private:
 
 	s_job job_for(const std::vector<int>& options, float side) const;
 	s_shown upload(const rt_meshtool::s_preview& preview);
-	void work(std::stop_token stop);
+	struct s_worker {
+		std::optional<s_job> m_drawing;
+		std::stop_source m_stop_drawing{ std::nostopstate };
+		std::condition_variable_any m_changed;
+		std::jthread m_thread;
+
+		bool active() const { return m_drawing && !m_stop_drawing.stop_requested(); }
+	};
+	void schedule(s_worker& worker);
+	void prepare_cards(const rt_meshtool::c_preview_source& source, uint64_t revision, std::stop_token stop);
+	void work(s_worker& worker, std::stop_token stop);
 	void take_done();
 	void forget_large();
 	void forget_all();
@@ -109,9 +119,8 @@ private:
 	uint32_t m_serial = 0, m_frame = 0;
 	std::filesystem::path m_mod, m_game;
 
-	// shared with the worker
-	std::mutex m_lock;
-	std::condition_variable_any m_changed;
+	// shared with the workers
+	std::mutex m_lock, m_wake_lock;
 	struct s_wanted {
 		std::filesystem::path m_mod, m_game;
 		uint64_t m_revision = 0;
@@ -119,11 +128,13 @@ private:
 		std::shared_ptr<void> m_keep;
 		std::vector<s_job> m_cards;
 		std::optional<s_job> m_latest;
+		bool m_first_turn_done = false;
+		bool m_can_fork = false, m_cards_started = false;
+		std::unique_ptr<rt_meshtool::c_preview_source> m_fork;
+
+		bool needs_fork() const { return m_can_fork && !m_cards_started && !m_cards.empty(); }
 	} m_wanted;
 	std::vector<s_done> m_done;
 	std::optional<s_done> m_ready;
-	std::optional<s_job> m_drawing;
-	std::stop_source m_stop_drawing;
-
-	std::jthread m_thread; // the last member
+	s_worker m_main, m_cards;
 };

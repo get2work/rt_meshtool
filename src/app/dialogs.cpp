@@ -19,7 +19,7 @@ void c_page::draw_dialogs() {
 	if (status.m_ask_replace && m_open != dialog::replace)
 		m_wanted = dialog::replace;
 
-	static constexpr const char* keys[] = { "", "about", "replace", "remove", "close" };
+	static constexpr const char* keys[] = { "", "about", "replace", "remove", "close", "source", "remove preset", "publish", "discard", "discard draft" };
 	if (m_wanted != dialog::none && m_open == dialog::none) {
 		m_open = std::exchange(m_wanted, dialog::none);
 		m_ui->open_popup(keys[static_cast<size_t>(m_open)]);
@@ -50,22 +50,99 @@ void c_page::draw_dialogs() {
 			m_ui->close_popup();
 		draw_question("\"" + m_form->m_name + "\" already exists. Replace it?", "Cancel", "Replace", action::keep, { action::replace });
 		break;
+	case dialog::source:
 	case dialog::remove: {
 		// the list can have changed meanwhile
 		const auto& models = status.m_models;
-		const auto model = std::find_if(models.begin(), models.end(), [this](const s_model_row& row) { return row.m_model.m_folder == m_removing; });
-		if (model == models.end() || revision(model->m_model) != m_removing_revision) {
+		const auto model = std::find_if(models.begin(), models.end(), [this](const s_model_row& row) { return row.m_model.m_folder == m_pending_model; });
+		if (model == models.end() || revision(model->m_model) != m_pending_revision) {
 			m_ui->close_popup();
 			break;
 		}
-		draw_question("Remove \"" + model->m_model.m_manifest.m_name + "\"? Your mod file stays.", "Cancel", "Remove", action::none,
-			{ action::remove, static_cast<int>(model - models.begin()) });
+		int index = static_cast<int>(model - models.begin());
+		const auto& manifest = model->m_model.m_manifest;
+		if (was == dialog::remove) {
+			draw_question("Remove \"" + manifest.m_name + "\"? Your mod file stays.", "Cancel", "Remove", action::none, { action::remove, index });
+			break;
+		}
+		if (status.locked() || status.m_ask_replace || !m_game || silver_palace() || manifest.m_game_id != game_id::genshin) {
+			m_ui->close_popup();
+			break;
+		}
+		const bool grouped = !m_pending_group.empty();
+		const auto& groups = status.m_model_groups;
+		const auto group = std::find_if(groups.begin(), groups.end(), [&](const s_model_group& item) {
+			return std::find(item.m_indices.begin(), item.m_indices.end(), index) != item.m_indices.end();
+		});
+		if (grouped != (group != groups.end()) || (grouped && (group->m_id != m_pending_group || group->m_indices.front() != index))) {
+			m_ui->close_popup();
+			break;
+		}
+		if (grouped)
+			index = static_cast<int>(group - groups.begin());
+		s_ui_label_desc question;
+		question.m_wrap = true;
+		m_widgets->label("To edit \"" + (grouped ? group->m_name : manifest.m_name) + "\", choose the original mod ZIP or folder.", question);
+		m_ui->space(8.f);
+		const auto off = m_ui->disabled(!m_focused || m_covered);
+		const auto row = m_ui->row("answers", { s_ui_track::flex(), s_ui_track::content(84.f), s_ui_track::content(84.f), s_ui_track::content(100.f) });
+		m_ui->space(0.f);
+		if (button("cancel", "Cancel", action::none))
+			m_ui->close_popup();
+		if (button("folder", "Folder", action::none)) {
+			answer(grouped ? action::edit_group_folder : action::edit_model_folder, index);
+			m_ui->close_popup();
+		}
+		if (button("zip", "Choose ZIP", action::none, true)) {
+			answer(grouped ? action::edit_group_zip : action::edit_model_zip, index);
+			m_ui->close_popup();
+		}
+		break;
+	}
+	case dialog::remove_preset: {
+		const auto& presets = m_form->m_wardrobe.m_presets;
+		const auto it = std::find_if(presets.begin(), presets.end(), [this](const auto& preset) { return preset.m_id == m_pending_preset; });
+		if (status.locked() || !status.m_wardrobe_available || m_pending_serial != m_mod_serial || it == presets.end()) {
+			m_ui->close_popup();
+			break;
+		}
+		const auto target = "#" + std::to_string(it - presets.begin() + 1) + " \"" + it->m_name + "\"";
+		draw_question("Remove " + target + " from the draft and all its contexts? The library will not change until you publish.",
+			"Cancel", "Remove", action::none, { action::preset_remove, static_cast<int>(it - presets.begin()) }, true);
+		break;
+	}
+	case dialog::discard_draft: {
+		if (!can_discard_draft() || m_pending_serial != m_mod_serial || m_pending_page_serial != m_page_serial) {
+			m_ui->close_popup();
+			break;
+		}
+		const auto off = m_ui->disabled(!m_focused || m_covered);
+		draw_question("Discard all unsaved wardrobe edits? This restores the previous draft without changing the library.",
+			"Cancel", "Discard edits", action::none, { action::wardrobe_discard_draft }, true);
+		break;
+	}
+	case dialog::publish:
+	case dialog::discard: {
+		if (!m_reviewing) {
+			m_ui->close_popup();
+			break;
+		}
+		const bool publish = was == dialog::publish;
+		const auto removals = status.m_wardrobe_removal_count;
+		const auto question = publish ? "Publishing \"" + m_form->m_wardrobe.m_name + "\" will remove " + std::to_string(removals) +
+			" previously exported " + (removals == 1 ? "model" : "models") + " from the library." :
+			"Discard this staged export? The library will not change.";
+		draw_question(question, "Back to review", publish ? "Publish & remove" : "Discard", action::none,
+			{ publish ? action::wardrobe_publish : action::wardrobe_discard }, true);
 		break;
 	}
 	case dialog::close:
 		if (!status.locked())
 			m_ui->close_popup(); // it has ended on its own
-		draw_question("A model is being converted. Stop and close?", "Keep going", "Stop and close", action::stay, { action::stop_and_close }, true);
+		if (m_reviewing)
+			draw_question("Discard this staged export and close?", "Keep reviewing", "Discard and close", action::stay, { action::stop_and_close }, true);
+		else
+			draw_question("A model is being converted. Stop and close?", "Keep going", "Stop and close", action::stay, { action::stop_and_close }, true);
 		break;
 	default:
 		break;

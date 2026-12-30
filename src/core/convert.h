@@ -153,6 +153,11 @@ namespace rt_meshtool {
 		virtual s_preview draw(std::span<const uint32_t> options, uint32_t size, float, float, std::stop_token cancel) {
 			return draw(options, size, cancel);
 		}
+
+		/*
+		* @brief On the owning thread after a successful draw. Returns an independent source for another worker, or null if unsupported.
+		*/
+		virtual std::unique_ptr<c_preview_source> fork_preview() const { return {}; }
 	};
 
 	/*

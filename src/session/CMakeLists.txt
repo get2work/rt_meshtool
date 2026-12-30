@@ -5,6 +5,7 @@ add_library(rt_meshtool_session STATIC
     status.h
     texts.cpp
     texts.h
+    wardrobe.cpp
     worker.cpp
     worker.h
 )

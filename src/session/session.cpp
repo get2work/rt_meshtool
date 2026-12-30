@@ -10,6 +10,9 @@
 #include "core/version.h"
 #include "session/texts.h"
 #include "system/files.h"
+#include "system/wardrobe_plans.h"
+#include "system/wardrobe_restore.h"
+#include "system/wardrobe_store.h"
 
 namespace fs = std::filesystem;
 
@@ -58,21 +61,46 @@ namespace rt_meshtool {
 		drop_blocked();
 	}
 
+	static void clear_export_result(s_status& status) {
+		if (status.m_wardrobe_step != wardrobe_step::complete)
+			return;
+		status.m_wardrobe_step = wardrobe_step::none;
+		status.m_convert_state = convert_state::idle;
+		status.m_convert_message = {};
+		status.m_details.clear();
+		status.m_wardrobe_notes.clear();
+		status.m_wardrobe_bytes = 0;
+	}
+
+	static void keep_draft(s_status& status) {
+		clear_export_result(status);
+		status.m_draft_dirty = true;
+		status.m_convert_message = { message_level::warning, "Choose Save draft or Discard edits before switching games or opening a mod." };
+	}
+
 	void c_session::update() {
 		m_worker.poll();
+		if (m_review && !current_wardrobe(*m_review))
+			discard_wardrobe(true);
 		m_update_worker.poll();
 		if (m_check == check_state::pending && !m_update_worker.busy())
 			start_update();
 		if (m_status.m_convert_state == convert_state::running)
 			m_status.m_progress = m_worker.progress();
-		if (m_refresh_pending && !m_worker.busy() && !m_status.locked())
+		if (m_refresh_pending && !m_worker.busy() && !m_status.locked() && !m_edit)
 			refresh();
 		if (!m_next_mod.empty() && !m_worker.busy())
 			open_mod(std::exchange(m_next_mod, {}));
 		find_reason();
+		m_status.m_draft_dirty = dirty_wardrobe();
+		if (m_status.m_wardrobe_step == wardrobe_step::complete &&
+			(m_unsaved_export ? m_form.m_wardrobe != *m_unsaved_export : m_status.m_draft_dirty))
+			clear_export_result(m_status);
+		if (m_status.m_wardrobe_step != wardrobe_step::complete)
+			m_unsaved_export.reset();
 		// a running conversion or an open question is not interrupted for an update
 		if (m_check == check_state::idle && m_staged.m_state == update_state::ready && m_status.m_update_check && !m_status.m_update_restart &&
-			!m_worker.busy() && !m_status.locked() && !m_status.m_ask_replace)
+			!m_worker.busy() && !m_status.locked() && !m_status.m_ask_replace && !m_edit && !m_relink && !m_status.m_draft_dirty)
 			apply_update();
 	}
 
@@ -87,7 +115,15 @@ namespace rt_meshtool {
 				return;
 			}
 		}
+		const auto previous = m_status.m_scripts;
 		m_status.m_scripts = open_scripts_folder(folder, id);
+		if (previous.m_path != m_status.m_scripts.m_path || m_status.m_scripts.m_state != folder_state::good) {
+			clear_export_result(m_status);
+			m_status.m_editing_group = false;
+		}
+		if (m_status.m_wardrobe_available && m_status.m_scripts.m_state == folder_state::good &&
+			(previous.m_state != folder_state::good || previous.m_path != m_status.m_scripts.m_path))
+			load_wardrobe();
 	}
 
 	void c_session::take_scripts(const fs::path& folder) {
@@ -107,7 +143,7 @@ namespace rt_meshtool {
 	}
 
 	void c_session::choose_scripts(const fs::path& folder) {
-		if (!m_status.locked() && !m_worker.busy())
+		if (!m_status.locked() && !m_worker.busy() && !m_edit)
 			take_scripts(folder);
 	}
 
@@ -120,6 +156,7 @@ namespace rt_meshtool {
 		const auto before_id = selected_game_id();
 		const bool wrong_folder = !preferred && m_status.m_game_state == game_state::wrong_folder;
 		const auto before_version = game() ? game()->m_version : std::string();
+		const auto pending = game() && dirty_wardrobe() ? std::optional{ *game() } : std::nullopt;
 		m_status.m_games = find_games();
 		if (m_added_game) {
 			m_added_game = read_game(m_added_game->m_folder);
@@ -137,6 +174,14 @@ namespace rt_meshtool {
 		for (size_t i = 0; i < m_status.m_games.size(); ++i)
 			if (!folder.empty() && m_status.m_games[i].m_id == id && same_folder(m_status.m_games[i].m_folder, folder))
 				m_status.m_game = static_cast<int>(i);
+		if (pending && (!game() || selected_game_id() != before_id || !same_folder(game()->m_folder, before))) {
+			// keep the missing installation selectable for draft recovery, never for conversion
+			m_added_game = pending;
+			m_added_game->m_version.clear();
+			m_status.m_game = static_cast<int>(m_status.m_games.size());
+			m_status.m_games.push_back(*m_added_game);
+			keep_draft(m_status);
+		}
 		check_game();
 		if (before_id != selected_game_id() || (!before.empty() && (!game() || !same_folder(game()->m_folder, before))) ||
 			(before_id == game_id::silver_palace && game() && game()->m_version != before_version)) {
@@ -161,9 +206,11 @@ namespace rt_meshtool {
 	}
 
 	void c_session::choose_game(const fs::path& folder) {
-		if (m_status.locked() || m_worker.busy())
+		if (m_status.locked() || m_worker.busy() || m_edit)
 			return;
 		const auto chosen = read_game(folder);
+		if (dirty_wardrobe() && (!chosen || !game() || chosen->m_id != selected_game_id() || !same_folder(chosen->m_folder, game()->m_folder)))
+			return keep_draft(m_status);
 		if (!chosen) {
 			m_status.m_game_state = game_state::wrong_folder;
 			return;
@@ -174,10 +221,12 @@ namespace rt_meshtool {
 	}
 
 	void c_session::select_game(int index) {
-		if (m_status.locked() || m_worker.busy() || index < 0 || index >= static_cast<int>(m_status.m_games.size()))
+		if (m_status.locked() || m_worker.busy() || m_edit || index < 0 || index >= static_cast<int>(m_status.m_games.size()))
 			return;
 		if (m_status.m_game == index)
 			return;
+		if (dirty_wardrobe())
+			return keep_draft(m_status);
 		m_status.m_game = index;
 		invalidate_on_game_switch();
 		check_game();
@@ -192,6 +241,7 @@ namespace rt_meshtool {
 
 	void c_session::list() {
 		m_status.m_models.clear();
+		m_status.m_model_groups.clear();
 		if (m_status.m_scripts.m_state != folder_state::good)
 			return;
 		const auto chosen_id = selected_game_id();
@@ -215,16 +265,20 @@ namespace rt_meshtool {
 			row.m_model = std::move(model);
 			m_status.m_models.push_back(std::move(row));
 		}
+		if (chosen_id == game_id::genshin)
+			m_status.m_model_groups = wardrobe_groups(models(), m_status.m_models);
+		if (m_status.m_editing_group && std::ranges::find(m_status.m_model_groups, m_form.m_wardrobe.m_id, &s_model_group::m_id) == m_status.m_model_groups.end())
+			m_status.m_editing_group = false;
 	}
 
 	void c_session::remove(int index) {
-		if (m_status.locked() || index < 0 || index >= static_cast<int>(m_status.m_models.size()))
+		if (m_status.locked() || m_edit || m_status.m_editing_group || index < 0 || index >= static_cast<int>(m_status.m_models.size()))
 			return;
 		start_removing(m_status.m_models[index].m_model.m_folder);
 	}
 
 	void c_session::remove_again() {
-		if (m_status.m_remove_blocked && !m_status.locked())
+		if (m_status.m_remove_blocked && !m_status.locked() && !m_edit && !m_status.m_editing_group)
 			start_removing(m_removing);
 	}
 
@@ -235,9 +289,11 @@ namespace rt_meshtool {
 		const auto done = [this](store_result result) {
 			m_status.m_models_message = { message_level::error, removed_text(result) };
 			m_status.m_remove_blocked = result == store_result::in_use;
+			if (result == store_result::done)
+				m_sources.erase(m_removing);
 			list();
 			if (result == store_result::done)
-				start_library();
+				start_library(true);
 		};
 		const bool started = m_worker.start([models = models(), folder, done, id](std::stop_token) -> c_worker::finish {
 			const auto result = remove_model(models, folder, usual_patience, id);
@@ -245,12 +301,13 @@ namespace rt_meshtool {
 		}, [done] { done(store_result::no_access); });
 		if (!started)
 			return;
+		clear_export_result(m_status);
 		m_removing = folder;
 		m_status.m_models_message = {};
 		m_status.m_remove_blocked = false;
 	}
 
-	void c_session::start_library() {
+	void c_session::start_library(bool removed) {
 		const auto id = selected_game_id();
 		if (id != game_id::genshin || m_status.m_scripts.m_state != folder_state::good || !game() || m_worker.busy())
 			return;
@@ -261,7 +318,25 @@ namespace rt_meshtool {
 		request.m_scripts = m_status.m_scripts.m_path;
 		request.m_game = game()->m_folder;
 		request.m_game_running = game_running(id);
-		const auto take = [this](const s_library_result& result) { m_status.m_library_message = library_message(result); };
+		const auto take = [this, removed](const s_library_result& result) {
+			m_status.m_library_message = library_message(result);
+			if (!removed || result.m_status != convert_status::done)
+				return;
+			// only the rebuilt catalog knows which members remain in each group
+			list();
+			if (!m_recovered_wardrobe)
+				return;
+			if (!dirty_wardrobe())
+				return load_wardrobe(m_clean_wardrobe.m_id);
+			auto& plan = m_form.m_wardrobe;
+			for (auto& preset : plan.m_presets) {
+				if (m_removing == models() / plan.m_character_id / wardrobe_model_id(plan.m_id, preset.m_id)) {
+					preset.m_selected = false;
+					m_status.m_convert_message = { message_level::warning, "Kept your unsaved draft. The removed preset is unchecked for export." };
+					break;
+				}
+			}
+		};
 		m_worker.start([this, request, take, library](std::stop_token cancel) -> c_worker::finish {
 			const auto result = library(request, [this](const s_progress& progress) { m_worker.report(progress); }, cancel);
 			return [take, result] { take(result); };
@@ -273,11 +348,16 @@ namespace rt_meshtool {
 	}
 
 	void c_session::convert_again(int index) {
-		if (m_status.locked() || index < 0 || index >= static_cast<int>(m_status.m_models.size()))
+		if (m_status.locked() || m_edit || m_status.m_editing_group || index < 0 || index >= static_cast<int>(m_status.m_models.size()))
 			return;
+		for (const auto& group : m_status.m_model_groups)
+			if (std::ranges::find(group.m_indices, index) != group.m_indices.end())
+				return edit_model(index);
 		const auto source = m_sources.find(m_status.m_models[index].m_model.m_folder);
 		if (source == m_sources.end() || m_worker.busy())
 			return;
+		if (dirty_wardrobe())
+			return keep_draft(m_status);
 		const auto manifest = m_status.m_models[index].m_model.m_manifest;
 		const auto [mod, inner] = source->second;
 		open_mod(mod);
@@ -287,7 +367,65 @@ namespace rt_meshtool {
 
 	// mod -------------------------------------------------------------------------------------------------------------
 
+	void c_session::edit_model(int index, const fs::path& source) {
+		begin_edit(index, source, {});
+	}
+
+	void c_session::edit_group(int index, const fs::path& source) {
+		if (index < 0 || static_cast<size_t>(index) >= m_status.m_model_groups.size())
+			return;
+		const auto& group = m_status.m_model_groups[index];
+		if (group.m_id.empty() || group.m_indices.empty())
+			return;
+		// one member can supply the source, but the entire published group has to match it
+		int member = group.m_indices.front();
+		for (const int row : group.m_indices) {
+			if (row < 0 || static_cast<size_t>(row) >= m_status.m_models.size())
+				return;
+			const auto& model = m_status.m_models[row];
+			if (model.m_model.m_manifest.m_character_id != group.m_character_id || model.m_model.m_manifest.m_outfit_id != group.m_outfit_id)
+				return;
+			if (model.m_has_source)
+				member = row;
+		}
+		begin_edit(member, source, group.m_id);
+	}
+
+	void c_session::begin_edit(int index, const fs::path& source, std::string group) {
+		if (m_check == check_state::closing || m_status.m_update_restart || m_worker.busy() || m_status.locked() ||
+			m_status.m_ask_replace || m_edit || m_status.m_editing_group || index < 0 || static_cast<size_t>(index) >= m_status.m_models.size() ||
+			selected_game_id() != game_id::genshin || !game() || m_status.m_scripts.m_state != folder_state::good)
+			return;
+		const auto model = std::make_shared<s_model>(m_status.m_models[index].m_model);
+		if (model->m_manifest.m_game_id != game_id::genshin)
+			return;
+		m_status.m_models_message = {};
+		m_status.m_remove_blocked = false;
+		if (source.empty() && m_status.m_mod_state == mod_state::ready &&
+			linked_options(model->m_manifest, m_status.m_inspection)) {
+			if (!group.empty() && !dirty_wardrobe())
+				load_wardrobe(group);
+			return take_edit({ model, std::move(group) });
+		}
+
+		const auto known = m_sources.find(model->m_folder);
+		if (source.empty() && known == m_sources.end()) {
+			m_status.m_models_message = { message_level::warning, "Choose the original mod folder or ZIP to edit this model." };
+			return;
+		}
+		if (dirty_wardrobe())
+			return keep_draft(m_status);
+		const auto input = source.empty() ? known->second.m_mod : source;
+		open_mod(input);
+		if (m_status.m_mod_state == mod_state::reading) {
+			m_relink = s_relink{ model, std::move(group) };
+			if (known != m_sources.end() && known->second.m_mod == input)
+				m_again_inner = known->second.m_inner;
+		}
+	}
+
 	void c_session::refuse_mod(s_message message) {
+		m_relink.reset();
 		m_status.m_mod_state = mod_state::refused;
 		m_status.m_mod_message = std::move(message);
 	}
@@ -299,7 +437,7 @@ namespace rt_meshtool {
 	}
 
 	void c_session::drop(const std::vector<fs::path>& paths) {
-		if (paths.empty() || m_status.locked())
+		if (paths.empty() || m_status.locked() || m_edit)
 			return;
 		if (paths.size() == 1) {
 			const auto& path = paths.front();
@@ -310,12 +448,15 @@ namespace rt_meshtool {
 				open_mod(path);
 			return;
 		}
+		if (dirty_wardrobe())
+			return keep_draft(m_status);
 		clear_mod({});
 		refuse_mod({ message_level::warning, "Drop one file or folder at a time." });
 	}
 
 	void c_session::clear_mod(const fs::path& mod) {
 		++m_mod_serial;
+		clear_wardrobe();
 		m_form = {};
 		m_folder.clear();
 		m_unpacked.reset();
@@ -323,6 +464,8 @@ namespace rt_meshtool {
 		m_unread.clear();
 		m_again.reset();
 		m_again_inner.clear();
+		m_relink.reset();
+		finish_edit(false);
 		m_status.m_ask_replace = false;
 		m_status.m_progress = {};
 		m_status.m_mod_serial = 0;
@@ -341,8 +484,10 @@ namespace rt_meshtool {
 	}
 
 	void c_session::open_mod(const fs::path& mod) {
-		if (mod.empty() || m_status.locked())
+		if (mod.empty() || m_status.locked() || m_edit)
 			return;
+		if (dirty_wardrobe())
+			return keep_draft(m_status);
 		if (m_worker.busy()) {
 			m_next_mod = mod;
 			if (m_status.m_mod_state == mod_state::reading)
@@ -431,7 +576,7 @@ namespace rt_meshtool {
 		m_status.m_mod_state = mod_state::reading;
 		m_status.m_mod_message = {};
 		const auto take = [this, folder, serial = m_mod_serial](const s_inspection& inspection) {
-			if (serial == m_mod_serial)
+			if (serial == m_mod_serial && m_next_mod.empty() && m_check != check_state::closing)
 				take_inspection(folder, inspection);
 		};
 		m_worker.start([inspect_mod, folder, take, installed = game()->m_folder](std::stop_token cancel) -> c_worker::finish {
@@ -460,8 +605,11 @@ namespace rt_meshtool {
 			m_form = {};
 			m_status.m_inspection = std::move(inspection);
 			m_status.m_mod_state = mod_state::several;
-			if (const auto inner = std::find(m_status.m_mods.begin(), m_status.m_mods.end(), m_again_inner); m_again && inner != m_status.m_mods.end())
-				choose_mod(static_cast<int>(inner - m_status.m_mods.begin()));
+			if ((m_again || m_relink) && !m_again_inner.empty()) {
+				const auto inner = std::ranges::find(m_status.m_mods, std::exchange(m_again_inner, {}));
+				if (inner != m_status.m_mods.end())
+					choose_mod(static_cast<int>(inner - m_status.m_mods.begin()));
+			}
 			return;
 		}
 
@@ -494,6 +642,9 @@ namespace rt_meshtool {
 			m_status.m_mod_folder = folder;
 			m_status.m_mod_serial = m_mod_serial;
 			m_status.m_mod_keep = m_unpacked;
+			load_wardrobe(m_relink ? std::string_view(m_relink->m_group) : std::string_view{});
+			if (m_relink)
+				take_edit(std::exchange(m_relink, {}).value());
 			return;
 		}
 		const s_problem unknown{ problem_kind::unknown_character };
@@ -509,8 +660,15 @@ namespace rt_meshtool {
 
 	void c_session::choose_mod(int index) {
 		const auto& mods = m_status.m_inspection.m_mods;
-		if (m_status.locked() || m_worker.busy() || index < 0 || index >= static_cast<int>(mods.size()))
+		if (m_status.locked() || m_worker.busy() || m_edit || index < 0 || index >= static_cast<int>(mods.size()))
 			return;
+		if (dirty_wardrobe()) {
+			const auto current = std::ranges::find(mods, m_folder);
+			m_form.m_mod = current == mods.end() ? -1 : static_cast<int>(current - mods.begin());
+			keep_draft(m_status);
+			return;
+		}
+		clear_wardrobe();
 		m_form.m_mod = index;
 		++m_mod_serial; // the pictures of the one before are no good any more
 		m_status.m_mod_folder.clear();
@@ -529,6 +687,8 @@ namespace rt_meshtool {
 		auto& reason = m_status.m_convert_off;
 		if (selected_game_id() == game_id::silver_palace)
 			reason = m_converter.m_sp.m_inspect ? "Silver Palace supports offline inspection and preview only" : "Silver Palace inspection is unavailable in this version";
+		else if (m_status.m_wardrobe_review)
+			reason = "Finish the wardrobe review or go back first";
 		else if (!m_converter.ready())
 			reason = cannot_convert_yet;
 		else if (m_status.m_scripts.m_state != folder_state::good)
@@ -553,15 +713,84 @@ namespace rt_meshtool {
 			reason.clear();
 	}
 
+	static bool edit_destination(const fs::path& root, const s_model& original, const std::string& name, const s_model_place& place) {
+		const bool replace = name == original.m_manifest.m_name;
+		if (place.m_folder.empty() || place.m_taken != replace || (place.m_folder == original.m_folder) != replace)
+			return false;
+		const auto catalog = model_wardrobes(root);
+		if (!catalog || wardrobe_destination(original.m_folder, *catalog) || wardrobe_destination(place.m_folder, *catalog))
+			return false;
+		bool found = false;
+		for (const auto& model : list_models(root)) {
+			if (model.m_folder == original.m_folder) {
+				if (model.m_damaged != original.m_damaged || model.m_bytes != original.m_bytes || manifest_text(model.m_manifest) != manifest_text(original.m_manifest))
+					return false;
+				found = true;
+			} else if (model.m_folder.parent_path() == original.m_folder.parent_path() && model.m_manifest.m_game_id == game_id::genshin &&
+				model.m_manifest.m_name == name && !wardrobe_destination(model.m_folder, *catalog)) {
+				return false;
+			}
+		}
+		return found;
+	}
+
+	static store_result store_conversion(const fs::path& root, const fs::path& work, const fs::path& place,
+		const std::shared_ptr<const s_model>& original, const std::string& name) {
+		if (!original)
+			return place_model(root, work, place);
+		// keep the destination check and placement under the same recursive writer lock, including retries
+		const c_library_lock writer(root);
+		if (!writer)
+			return store_result::in_use;
+		const auto current = find_place(root, original->m_manifest.m_character_id, name);
+		if (place != current.m_folder || !edit_destination(root, *original, name, current))
+			return store_result::refused;
+		return place_model(root, work, place);
+	}
+
+	static bool matches_edit(const s_convert_request& request, const s_inspection& found) {
+		const auto installed = read_game(request.m_game);
+		if (!installed || installed->m_id != game_id::genshin || installed->m_version != request.m_game_version || installed->m_edition != request.m_edition)
+			return false;
+		const auto text = read_file(request.m_output / manifest_name, 16 * 1024 * 1024);
+		const auto manifest = text ? parse_manifest(*text) : std::nullopt;
+		if (!manifest || manifest->m_game_id != game_id::genshin || manifest->m_name != request.m_name)
+			return false;
+		const auto options = linked_options(*manifest, found);
+		if (!options || options->size() != request.m_options.size())
+			return false;
+		for (size_t i = 0; i < options->size(); ++i) {
+			const auto& row = found.m_variants[i];
+			if ((!row.m_parent_distance || row.applies_to(request.m_options[i - row.m_parent_distance])) &&
+				static_cast<uint32_t>((*options)[i]) != request.m_options[i])
+				return false;
+		}
+		return true;
+	}
+
 	void c_session::convert() {
+		if (!m_edit && !m_status.m_editing_group && !m_status.m_ask_replace)
+			request_conversion();
+	}
+
+	void c_session::request_conversion() {
 		find_reason();
 		if (m_status.locked() || !m_status.m_convert_off.empty())
 			return;
+		clear_export_result(m_status);
 		auto& name = m_form.m_name;
 		name.erase(0, name.find_first_not_of(' '));
 		name.erase(name.find_last_not_of(' ') + 1);
 
 		const auto place = find_place(models(), m_status.m_inspection.m_character_id, name, selected_game_id());
+		if (m_edit) {
+			if (!edit_destination(models(), *m_edit->m_model, name, place)) {
+				m_status.m_convert_state = convert_state::failed;
+				m_status.m_convert_message = { message_level::error, "The model changed or the name is taken. Choose a new name or reopen the model." };
+				return;
+			}
+			m_edit->m_confirmed = m_form.m_options;
+		}
 		m_place = place.m_folder;
 		m_status.m_ask_replace = place.m_taken;
 		if (!place.m_taken)
@@ -569,8 +798,19 @@ namespace rt_meshtool {
 	}
 
 	void c_session::answer_replace(bool replace) {
-		if (std::exchange(m_status.m_ask_replace, false) && replace)
-			start_conversion();
+		if (!std::exchange(m_status.m_ask_replace, false) || !replace || m_check == check_state::closing)
+			return;
+		if (m_edit) {
+			const auto& original = *m_edit->m_model;
+			const auto place = find_place(models(), original.m_manifest.m_character_id, m_form.m_name);
+			if (m_form.m_name != original.m_manifest.m_name || m_edit->m_serial != m_mod_serial || m_form.m_mod != m_edit->m_before.m_mod ||
+				m_form.m_options != m_edit->m_confirmed || m_place != place.m_folder || !edit_destination(models(), original, m_form.m_name, place)) {
+				m_status.m_convert_state = convert_state::failed;
+				m_status.m_convert_message = { message_level::error, "The model or choices changed. Check them before applying again." };
+				return;
+			}
+		}
+		start_conversion();
 	}
 
 	void c_session::start_conversion() {
@@ -584,6 +824,14 @@ namespace rt_meshtool {
 		m_status.m_details.clear();
 		m_status.m_notes.clear();
 		m_status.m_progress = {};
+		m_status.m_wardrobe_notes.clear();
+		m_status.m_wardrobe_bytes = 0;
+		if (m_status.m_wardrobe_available && !m_form.m_options.empty() && wardrobe_transformation(m_status.m_inspection.m_character_id).empty() &&
+			wardrobe_context(static_cast<uint32_t>(m_form.m_options.front())) == "honor") {
+			m_status.m_convert_state = convert_state::failed;
+			m_status.m_convert_message = { message_level::error, "Transformation is unavailable for this character. Choose a Normal or Swimming look instead." };
+			return;
+		}
 		m_running_name = m_form.m_name;
 		m_work = make_work_folder(models());
 		if (m_work.empty()) {
@@ -604,14 +852,18 @@ namespace rt_meshtool {
 			request.m_options.push_back(static_cast<uint32_t>(option));
 
 		m_status.m_convert_state = convert_state::running;
-		m_worker.start([this, request, models = models(), place = m_place, id, convert_mod](std::stop_token cancel) -> c_worker::finish {
+		const auto original = m_edit ? m_edit->m_model : nullptr;
+		m_worker.start([this, request, models = models(), place = m_place, original, convert_mod](std::stop_token cancel) -> c_worker::finish {
 			auto result = convert_mod(request, [this](const s_progress& progress) { m_worker.report(progress); }, cancel);
 			auto stored = store_result::refused;
 			if (result.m_status == convert_status::done) {
 				if (cancel.stop_requested())
 					result.m_status = convert_status::cancelled;
-				else
-					stored = place_model(models, request.m_output, place, usual_patience, id);
+				else if (original && !matches_edit(request, m_status.m_inspection)) {
+					result.m_status = convert_status::failed;
+					result.m_problems.push_back({ problem_kind::not_supported, {}, 0, {}, true, "The game or mod choices changed. Reopen the original mod before editing." });
+				} else
+					stored = store_conversion(models, request.m_output, place, original, request.m_name);
 			}
 			return [this, result, stored] { end_conversion(result, stored); };
 		}, [this] {
@@ -649,6 +901,7 @@ namespace rt_meshtool {
 			}
 			m_sources[m_place] = { status.m_mod, m_form.m_mod >= 0 && m_form.m_mod < static_cast<int>(status.m_mods.size()) ? status.m_mods[static_cast<size_t>(m_form.m_mod)] : std::string() };
 			m_work.clear();
+			finish_edit(false);
 			list();
 			start_library();
 			return;
@@ -676,8 +929,9 @@ namespace rt_meshtool {
 		const auto done = [this](store_result stored) {
 			end_conversion({ convert_status::done, std::exchange(m_left_out, {}) }, stored);
 		};
-		if (m_worker.start([models = models(), work = m_work, place = m_place, done, id](std::stop_token) -> c_worker::finish {
-			const auto stored = place_model(models, work, place, usual_patience, id);
+		const auto original = m_edit ? m_edit->m_model : nullptr;
+		if (m_worker.start([models = models(), work = m_work, place = m_place, done, original, name = m_running_name](std::stop_token) -> c_worker::finish {
+			const auto stored = store_conversion(models, work, place, original, name);
 			return [done, stored] { done(stored); };
 		}, [done] { done(store_result::no_access); }))
 			m_status.m_convert_state = convert_state::saving;
@@ -697,7 +951,9 @@ namespace rt_meshtool {
 	}
 
 	void c_session::cancel() {
-		if (m_status.m_convert_state == convert_state::running) {
+		if (m_status.m_wardrobe_review)
+			discard_wardrobe(false);
+		else if (m_status.m_convert_state == convert_state::running) {
 			m_status.m_convert_state = convert_state::stopping;
 			m_worker.cancel();
 		} else if (m_status.m_convert_state == convert_state::blocked) {
@@ -705,7 +961,10 @@ namespace rt_meshtool {
 			m_status.m_convert_state = convert_state::cancelled;
 			m_status.m_convert_message = { message_level::note, "Cancelled. Nothing was saved." };
 		} else if (m_status.m_mod_state == mod_state::reading) {
+			m_relink.reset();
 			m_worker.cancel();
+		} else if (m_relink) {
+			m_relink.reset();
 		}
 	}
 
@@ -714,6 +973,7 @@ namespace rt_meshtool {
 		// callers already refused when m_worker.busy(), so nothing in flight to cancel.
 		clear_mod({});
 		m_status.m_models.clear();
+		m_status.m_model_groups.clear();
 		m_status.m_models_message = {};
 		m_status.m_library_message = {};
 		m_status.m_remove_blocked = false;
@@ -739,7 +999,7 @@ namespace rt_meshtool {
 	void c_session::refresh() {
 		if (m_check == check_state::closing)
 			return;
-		m_refresh_pending = m_status.locked() || m_worker.busy();
+		m_refresh_pending = m_status.locked() || m_worker.busy() || m_edit.has_value();
 		if (m_refresh_pending)
 			return;
 		take_games();

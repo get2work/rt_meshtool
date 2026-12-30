@@ -1,11 +1,61 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/page.h"
+#include "app/layers.h"
 
 #include <cstdio>
 
 using namespace std::chrono_literals;
 
 #define check(test) do { if (!(test)) { std::printf("FAIL turn: %s\n", #test); return 1; } } while (false)
+
+static int layer_checks() {
+	using namespace rt_meshtool;
+	s_inspection found;
+	found.m_variants = {
+		{ "Wardrobe", { "Day", "Swim", "Formal" } },
+		{ "Belt", { "On", "Off" }, 0, 1, 0b011 },
+		{ "Jacket", { "On", "Off" }, 0, 2, 0b100 },
+		{ "Pin", { "Gold", "Silver" }, 0, 1, 0b001 },
+		{ "Accessories", { "A", "B", "C", "D", "E", "F", "G", "H" } },
+		{ "Bad link", { "On", "Off" }, 0, 6, 1 },
+		{ "Empty", {} }
+	};
+	std::vector<int> options{ 0, 1, 0, 1, 7, 1, 0 };
+	check(visible_layers(found, {}, true).empty());
+	check(visible_layers(found, options, false) == std::vector<size_t>({ 0, 1, 4 }));
+	check(visible_layers(found, options, true) == std::vector<size_t>({ 1, 4 }));
+	options[0] = 2;
+	const auto formal = visible_layers(found, options, true);
+	check(formal == std::vector<size_t>({ 2, 3, 4 }));
+	const auto before = options;
+	const auto count = found.m_variants[formal.back()].m_options.size();
+	const int selected = options[formal.back()];
+	check(layer_page(count, 3, selected, 0) == 6);
+	check(layer_page(count, 3, selected, 1) == 0);
+	check(layer_page(count, 3, selected, 4) == 3);
+	check(layer_page(count, 5, selected, 4) == 0);
+	check(layer_page(count, 5, selected, 0) == 5);
+	check(layer_page(count, 8, selected, 0) == 0);
+	check(options == before);
+	options[4] = 0;
+	check(visible_layers(found, options, true) == formal);
+	options[2] = 1;
+	check(visible_layers(found, options, true) == std::vector<size_t>({ 2, 4 }));
+	options[0] = -1;
+	check(visible_layers(found, options, true) == std::vector<size_t>({ 4 }));
+	check(options == std::vector<int>({ -1, 1, 1, 1, 0, 1, 0 }));
+	std::puts("PASS layers: original row indices, hidden parents and retained choices");
+
+	check(layer_page(13, 6, 12, 0) == 12);
+	check(layer_page(13, 6, 0, 13) == 12);
+	check(layer_page(13, 6, 6, 14) == 6);
+	check(layer_page(13, 6, 13, 0) == 0);
+	check(layer_page(13, 6, -1, 0) == 0);
+	check(layer_page(13, 0, 12, 0) == 0);
+	check(layer_page(0, 6, 0, 0) == 0);
+	std::puts("PASS strip: pinned browsing, follow selection, resizing and last page");
+	return 0;
+}
 
 int main() {
 	s_preview_turn turn;
@@ -47,7 +97,6 @@ int main() {
 	turn.advance(start + 731s + 20ms, false, 0.f, 0.f);
 	check(turn.m_yaw != before_cover);
 	std::printf("PASS turn: %d distinct steps at 15 degrees/s, pause, drag, wrap, cover and resume\n", changes);
-	check(turn.resolution(740.f, 1.5f) * 1.5f <= 320.f);
 	turn.m_playing = false;
 	check(turn.resolution(740.f, 1.5f) == 512.f);
 	const float stopped = turn.m_yaw;
@@ -73,6 +122,33 @@ int main() {
 	check(!turn.m_playing && !turn.m_dragging && turn.m_yaw == 0.f && turn.m_pitch == 0.f && turn.m_zoom == 100);
 	check(turn.m_offset.m_x == 0.f && turn.m_offset.m_y == 0.f);
 	std::puts("PASS controls: pause, manual drag, pan, zoom limits and reset");
+
+	for (const int zoom : { 100, 200 }) {
+		s_preview_turn preview;
+		preview.zoom(zoom - 100);
+		const float side = zoom == 100 ? 360.f : 180.f;
+		const auto full_resolution = [&] {
+			for (const float scale : { 1.f, 1.5f, 2.f }) {
+				const float fitted = preview.resolution(side, scale);
+				const float capped = preview.resolution(zoom == 100 ? 800.f : 400.f, scale) * scale;
+				if (fitted != 360.f || capped != 768.f) {
+					std::printf("zoom %d%%, scale %.1f: fitted %.1f (expected 360), capped %.1f px (expected 768)\n", zoom, scale, fitted, capped);
+					return false;
+				}
+			}
+			return true;
+		};
+		preview.advance(start, false, 0.f, 0.f);
+		preview.advance(start + 20ms, false, 0.f, 0.f);
+		check(preview.m_yaw != 0.f && full_resolution());
+		preview.m_playing = false;
+		preview.advance(start + 40ms, false, 0.f, 0.f);
+		check(full_resolution());
+		preview.advance(start + 60ms, true, 0.f, 0.f);
+		preview.advance(start + 80ms, true, 10.f, -25.f);
+		check(preview.m_dragging && preview.m_pitch != 0.f && full_resolution());
+	}
+	std::puts("PASS resolution: auto, pause and manual rotation at both zoom levels and all three DPI scales");
 
 	rt_meshtool::s_manifest saved;
 	rt_meshtool::s_inspection mod;
@@ -130,5 +206,5 @@ int main() {
 	mod.m_variants[2].m_parent_distance = 3;
 	check(!linked_options(saved, mod));
 	std::puts("PASS wardrobe: only applicable saved choices, hidden defaults and invalid links");
-	return 0;
+	return layer_checks();
 }

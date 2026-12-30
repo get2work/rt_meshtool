@@ -9,6 +9,7 @@
 
 #include "core/convert.h"
 #include "core/unity/bytes.h"
+#include "system/wardrobe_catalog.h"
 
 // the one library the script opens: <scripts>\rt_genshin\models\_live\<first 8 of its sha256>.blk and library.json beside it.
 // the game's own host block comes first, then every model.blk whole. it is written after a conversion and after a removal
@@ -24,6 +25,8 @@ namespace rt_meshtool {
 		std::function<std::optional<uint32_t>(uint64_t)> m_bundle_of; // a prefab's path hash -> its bundle. empty: from the game's index
 		bool m_game_running = false;     // old libraries are deleted only while the game is not running
 		uint64_t m_max_bytes = library_max_bytes; // refuse above this. tests use a smaller one
+		std::optional<s_wardrobe_entry> m_wardrobe; // replace only this wardrobe's selection
+		std::optional<uint64_t> m_reviewed_bytes; // upper bound for the whole library, including the host
 	};
 
 	struct s_library_result {
@@ -33,12 +36,13 @@ namespace rt_meshtool {
 		std::string m_file;      // <first 8 of sha256>.blk, empty if none was written
 		uint64_t m_bytes = 0;    // of the whole library
 		std::vector<s_problem> m_problems; // warnings: models left out. failed: at least one that blocks
+		std::string m_sha256; // full lowercase digest of the published block
 	};
 
 	/*
 	* @param cancel - asked between two models and before writing.
 	* @brief Runs until it is done, call it on a worker. Failures come back in the result, only std::bad_alloc is thrown.
-	* library.json is written last, by rename; a model whose model.blk does not match its manifest is left out with a note.
+	* The optional wardrobe catalog follows library.json by rename; a model whose model.blk does not match its manifest is left out with a note.
 	*/
 	using library_function = s_library_result(const s_library_request& request, const progress_callback& progress, std::stop_token cancel);
 

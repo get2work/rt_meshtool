@@ -55,6 +55,8 @@ public:
 	bool card(fgui::c_ui_key key, const std::filesystem::path& file, const std::string& content, std::string_view name, float side);
 	fgui::image_handle card_image(const std::filesystem::path& file, const std::string& content) { return m_cards.large(file, content); }
 
+	void thumbnail(const fgui::s_ui_item& item, fgui::image_handle image, bool waiting, std::string_view why);
+
 	struct s_option_card {
 		std::string_view m_name;
 		fgui::image_handle m_image{};
@@ -97,7 +99,7 @@ private:
 	fgui::s_rectf m_field{}, m_item{};
 	bool m_editing = false, m_item_hot = false;
 
-	bool m_typing_name = false;
+	uint64_t m_typing_name = 0;
 	float m_choice_room = 200.f;
 	std::unordered_map<std::string, float> m_rooms;       // of wrapped texts in the last frame
 	std::unordered_map<std::string, std::string> m_paths; // shortened ones

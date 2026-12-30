@@ -24,7 +24,7 @@ namespace rt_meshtool {
 	}
 
 	// inspect each parent before looking below it, including when the destination is still missing
-	static folder_state check_directory(const fs::path& path) {
+	folder_state check_directory(const fs::path& path) {
 		if (!path.is_absolute() || path.root_name().native().size() != 2 || is_remote(path))
 			return folder_state::network;
 		auto folder = path.root_path();

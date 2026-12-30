@@ -13,14 +13,18 @@ c_preview_pictures::c_preview_pictures(fgui::c_renderer& renderer, open_preview_
 		: m_renderer(renderer), m_open(open), m_wake(std::move(wake)) {}
 
 c_preview_pictures::~c_preview_pictures() {
-	// in this order: the worker looks at the first under the lock before it starts a picture
-	m_thread.request_stop();
+	// stop both queues before joining either draw
+	m_main.m_thread.request_stop();
+	m_cards.m_thread.request_stop();
 	{
 		const std::lock_guard guard(m_lock);
-		m_stop_drawing.request_stop();
+		m_main.m_stop_drawing.request_stop();
+		m_cards.m_stop_drawing.request_stop();
 	}
-	if (m_thread.joinable())
-		m_thread.join();
+	if (m_main.m_thread.joinable())
+		m_main.m_thread.join();
+	if (m_cards.m_thread.joinable())
+		m_cards.m_thread.join();
 	forget_all();
 }
 
@@ -52,19 +56,21 @@ void c_preview_pictures::begin_source(open_preview_function* open, const std::fi
 	++m_frame;
 	m_asked.clear();
 	m_turn.reset();
-	if (open && !m_thread.joinable())
-		m_thread = std::jthread([this](std::stop_token stop) { work(stop); });
 	if (serial != m_serial || mod != m_mod || game != m_game || open != m_wanted.m_open) {
 		m_serial = serial;
 		m_mod = mod;
 		m_game = game;
 		forget_all();
+		s_wanted previous; // release any unclaimed fork and its files outside the lock
 		const std::lock_guard guard(m_lock);
-		m_wanted = { mod, game, m_wanted.m_revision + 1, open, !open || mod.empty() ? nullptr : std::move(keep), {}, {} };
+		previous = std::move(m_wanted);
+		m_wanted = { mod, game, previous.m_revision + 1, open, !open || mod.empty() ? nullptr : std::move(keep), {}, {} };
 		m_done.clear();
 		m_ready.reset();
-		m_stop_drawing.request_stop();
-		m_changed.notify_all();
+		for (auto* worker : { &m_main, &m_cards }) {
+			worker->m_stop_drawing.request_stop();
+			worker->m_changed.notify_one();
+		}
 	}
 	take_done();
 }
@@ -213,74 +219,120 @@ void c_preview_pictures::end_frame() {
 	const auto asked = [&](const s_job& job) {
 		return std::any_of(m_asked.begin(), m_asked.end(), [&](const s_job& card) { return card.m_key == job.m_key; });
 	};
-	if (m_drawing && (m_drawing->m_key.empty() ? !m_turn || !m_drawing->same_view(*m_turn) : !asked(*m_drawing)))
-		m_stop_drawing.request_stop();
+	if (m_main.active() && (!m_turn || !m_main.m_drawing->same_view(*m_turn)))
+		m_main.m_stop_drawing.request_stop();
+	if (m_cards.active() && !asked(*m_cards.m_drawing))
+		m_cards.m_stop_drawing.request_stop();
 
-	// The worker can have finished another picture since get().
-	const auto active = [&](const s_job& job) { return m_drawing == job && !m_stop_drawing.stop_requested(); };
+	// Either worker can have finished another picture since get().
 	if (m_ready && (!m_turn || !m_ready->m_job.same_view(*m_turn)))
 		m_ready.reset();
 	m_wanted.m_latest.reset();
-	if (m_turn && !m_retry && m_turn != m_last && !active(*m_turn) && (!m_ready || m_ready->m_job != *m_turn))
+	if (m_turn && !m_retry && m_turn != m_last && !(m_main.active() && m_main.m_drawing == m_turn) && (!m_ready || m_ready->m_job != *m_turn))
 		m_wanted.m_latest = std::move(m_turn);
 
 	m_wanted.m_cards.clear();
 	for (auto card = m_asked.rbegin(); card != m_asked.rend(); ++card)
-		if (!active(*card) && std::none_of(m_done.begin(), m_done.end(), [&](const s_done& done) { return done.m_job.m_key == card->m_key; }))
+		if (!(m_cards.active() && m_cards.m_drawing == *card) && std::none_of(m_done.begin(), m_done.end(), [&](const s_done& done) { return done.m_job.m_key == card->m_key; }))
 			m_wanted.m_cards.push_back(std::move(*card));
-	if (m_wanted.m_latest || !m_wanted.m_cards.empty())
-		m_changed.notify_one();
+	if (m_wanted.m_latest || m_wanted.needs_fork())
+		schedule(m_main);
+	if (!m_wanted.m_cards.empty())
+		schedule(m_cards);
 }
 
-void c_preview_pictures::work(std::stop_token stop) {
+void c_preview_pictures::schedule(s_worker& worker) {
+	if (!worker.m_thread.joinable())
+		worker.m_thread = std::jthread([this, &worker](std::stop_token stop) { work(worker, stop); });
+	else
+		worker.m_changed.notify_one();
+}
+
+void c_preview_pictures::prepare_cards(const c_preview_source& source, uint64_t revision, std::stop_token stop) {
+	std::unique_ptr<c_preview_source> fork;
+	try {
+		fork = source.fork_preview();
+	} catch (...) {
+		// A fork is optional. A null handoff uses the ordinary opener.
+	}
+	const std::lock_guard guard(m_lock);
+	if (stop.stop_requested() || revision != m_wanted.m_revision || !m_wanted.needs_fork())
+		return;
+	m_wanted.m_fork = std::move(fork);
+	m_wanted.m_cards_started = true;
+	m_cards.m_changed.notify_one();
+}
+
+void c_preview_pictures::work(s_worker& worker, std::stop_token stop) {
+	// Each source caches one assembled figure. Cards must not replace the one being turned.
+	const bool card = &worker == &m_cards;
+	std::shared_ptr<void> keep;
 	std::unique_ptr<c_preview_source> source;
 	uint64_t revision = 0;
-	bool prefer_card = false;
-	for (;;) {
+	while (!stop.stop_requested()) {
 		std::filesystem::path mod, game;
-		std::shared_ptr<void> keep;
 		std::stop_token cancel;
 		open_preview_function* open = nullptr;
 		{
 			std::unique_lock lock(m_lock);
 			auto& cards = m_wanted.m_cards;
 			auto& latest = m_wanted.m_latest;
-			m_changed.wait(lock, stop, [&] { return revision != m_wanted.m_revision || latest || !cards.empty(); });
+			const auto pending = [&] {
+				if (revision != m_wanted.m_revision)
+					return true;
+				if (!card)
+					return latest.has_value() || m_wanted.needs_fork();
+				return !cards.empty() && !m_wanted.needs_fork() && (m_wanted.m_first_turn_done || (!latest && !m_main.active()));
+			};
+			// Only the extra source expires. Keep a thumbnail-only viewer warm.
+			worker.m_changed.wait(lock, stop, [&] { return pending() || (card && source && m_wanted.m_first_turn_done); });
+			const bool expired = !pending() && !worker.m_changed.wait_for(lock, stop, std::chrono::seconds(2), pending);
 			if (stop.stop_requested())
 				return;
-			if (revision != m_wanted.m_revision) {
+			if (expired || revision != m_wanted.m_revision) {
+				if (expired)
+					m_wanted.m_cards_started = false;
 				revision = m_wanted.m_revision;
-				prefer_card = false;
 				lock.unlock();
 				source.reset();
+				keep.reset();
 				continue;
 			}
-			if (latest && (!prefer_card || cards.empty())) {
-				m_drawing = std::move(latest);
-				latest.reset();
-				prefer_card = true;
-			} else {
-				m_drawing = std::move(cards.back());
+			// Publish the main picture first, then fork before starting another angle.
+			if (!card && m_wanted.needs_fork()) {
+				lock.unlock();
+				prepare_cards(*source, revision, stop);
+				continue;
+			}
+			if (card) {
+				m_wanted.m_cards_started = true;
+				if (m_wanted.m_fork) {
+					keep = m_wanted.m_keep;
+					source = std::move(m_wanted.m_fork);
+				}
+				worker.m_drawing = std::move(cards.back());
 				cards.pop_back();
-				prefer_card = false;
+			} else {
+				worker.m_drawing = std::move(latest);
+				latest.reset();
 			}
 			if (!source) {
 				mod = m_wanted.m_mod;
 				game = m_wanted.m_game;
 				open = m_wanted.m_open;
+				keep = m_wanted.m_keep;
 			}
-			keep = m_wanted.m_keep;
-			m_stop_drawing = {};
-			cancel = m_stop_drawing.get_token();
+			worker.m_stop_drawing = {};
+			cancel = worker.m_stop_drawing.get_token();
 		}
 
 		s_preview result;
 		try {
 			if (!source)
 				source = open(mod, game);
-			const auto& job = *m_drawing;
+			const auto& job = *worker.m_drawing;
 			result = source->draw(job.m_options, job.m_pixels, job.m_yaw, job.m_pitch, cancel);
-			// A detailed view can exceed a source's drawing budget even though the moving picture worked.
+			// A large preview can exceed the source's drawing budget.
 			if (job.m_key.empty() && job.m_pixels > 320 && !cancel.stop_requested() && !has_pixels(result))
 				result = source->draw(job.m_options, 320, job.m_yaw, job.m_pitch, cancel);
 		} catch (const std::exception&) {
@@ -290,16 +342,31 @@ void c_preview_pictures::work(std::stop_token stop) {
 
 		{
 			const std::lock_guard guard(m_lock);
-			auto job = std::move(*m_drawing);
-			m_drawing.reset();
-			if (cancel.stop_requested() || stop.stop_requested() || revision != m_wanted.m_revision)
+			auto job = std::move(*worker.m_drawing);
+			worker.m_drawing.reset();
+			if (stop.stop_requested() || revision != m_wanted.m_revision)
 				continue;
-			if (job.m_key.empty())
-				m_ready = s_done{ std::move(job), std::move(result) };
-			else
+			if (!card) {
+				const bool warm = !cancel.stop_requested() && has_pixels(result);
+				if (!warm && m_wanted.needs_fork())
+					m_cards.m_changed.notify_one();
+				m_wanted.m_can_fork = warm;
+			}
+			if (cancel.stop_requested())
+				continue;
+			if (card) {
 				m_done.push_back({ std::move(job), std::move(result) });
+			} else {
+				m_ready = s_done{ std::move(job), std::move(result) };
+				if (!m_wanted.m_first_turn_done) {
+					m_wanted.m_first_turn_done = true;
+					m_cards.m_changed.notify_one();
+				}
+			}
 		}
-		if (m_wake)
+		if (m_wake) {
+			const std::lock_guard guard(m_wake_lock);
 			m_wake();
+		}
 	}
 }

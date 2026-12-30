@@ -80,6 +80,20 @@ static void act(s_app& app, const s_action& wanted) {
 	case action::select_game: session.select_game(wanted.m_index); break;
 	case action::choose_mod: session.choose_mod(session.form().m_mod); break;
 	case action::convert: session.convert(); break;
+	case action::preset_edit:
+	case action::edit_apply:
+	case action::edit_cancel:
+	case action::preset_save:
+	case action::preset_update:
+	case action::preset_preview:
+	case action::preset_remove:
+	case action::wardrobe_save:
+	case action::wardrobe_discard_draft:
+	case action::wardrobe_prepare:
+	case action::wardrobe_publish:
+	case action::wardrobe_discard:
+		session.wardrobe_action(wanted.m_kind, wanted.m_index);
+		break;
 	case action::replace: session.answer_replace(true); break;
 	case action::keep: session.answer_replace(false); break;
 	case action::cancel: session.cancel(); break;
@@ -89,6 +103,22 @@ static void act(s_app& app, const s_action& wanted) {
 	case action::remove_again: session.remove_again(); break;
 	case action::toggle_update: session.toggle_update(); break;
 	case action::convert_again: session.convert_again(wanted.m_index); break;
+	case action::edit_model: session.edit_model(wanted.m_index); break;
+	case action::edit_group: session.edit_group(wanted.m_index); break;
+	case action::edit_model_folder:
+	case action::edit_model_zip:
+	case action::edit_group_folder:
+	case action::edit_group_zip: {
+		const bool folder = wanted.m_kind == action::edit_model_folder || wanted.m_kind == action::edit_group_folder;
+		const auto source = folder ? browse_folder(owner, L"Choose the original mod folder") : browse_mod_file(owner, false);
+		if (source.empty())
+			break;
+		if (wanted.m_kind == action::edit_group_folder || wanted.m_kind == action::edit_group_zip)
+			session.edit_group(wanted.m_index, source);
+		else
+			session.edit_model(wanted.m_index, source);
+		break;
+	}
 	case action::stop_and_close:
 		session.cancel_for_close();
 		app.m_closing = true;

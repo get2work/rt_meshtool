@@ -24,9 +24,10 @@ namespace rt_meshtool {
 	};
 
 	/*
-	* @return Nothing if the mesh cannot be read: the picture is only for the list, the model is fine without it.
+	* @param hidden - one bit per original sub-mesh slot, before leaving out missing textures.
+	* @return Nothing if the mesh cannot be read or has no visible pieces.
 	*/
-	std::optional<s_figure_shape> game_shape(const c_game& game, const s_prefab& prefab, const s_renderer& renderer);
+	std::optional<s_figure_shape> game_shape(const c_game& game, const s_prefab& prefab, const s_renderer& renderer, uint32_t hidden = 0);
 	s_figure_shape mod_shape(const s_drawn_mesh& drawn, std::span<const s_material> materials); // one material for each sub-mesh
 
 	s_image draw_shapes(std::span<const s_figure_shape* const> shapes, uint32_t side);

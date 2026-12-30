@@ -7,14 +7,18 @@
 #include <fstream>
 #include <functional>
 #include <thread>
+#include <utility>
 
 #include <miniz.h>
 
+#include "core/game/hash.h"
 #include "core/sp/sp.h"
 #include "demo/pretend.h"
 #include "sp_fixtures.h"
 #include "session/session.h"
 #include "session/texts.h"
+#include "system/files.h"
+#include "system/wardrobe_plans.h"
 
 using namespace rt_meshtool;
 namespace fs = std::filesystem;
@@ -464,6 +468,11 @@ namespace rt_meshtool {
 			session.m_status.m_game = -1;
 			session.check_game();
 		}
+
+		static int add_game(c_session& session, const s_game& game) {
+			session.m_status.m_games.push_back(game);
+			return static_cast<int>(session.m_status.m_games.size() - 1);
+		}
 	};
 }
 
@@ -668,6 +677,1466 @@ TEST(session_sp_raw_preview) {
 	CHECK(converter.for_game(game_id::silver_palace).m_open_preview == sp::open_preview);
 	session.convert();
 	CHECK(!session.busy() && status.m_convert_state == convert_state::idle && !status.m_convert_off.empty());
+}
+
+namespace {
+	s_inspection wardrobe_inspection(const fs::path& mod, const fs::path&, std::stop_token) {
+		s_inspection result;
+		result.m_name = "Collection";
+		const bool shenhe = mod.filename() == "shenhe";
+		result.m_character_id = shenhe ? "shenhe" : "anastasya";
+		result.m_character = shenhe ? "Shenhe" : "Anastasya";
+		result.m_outfit_id = "default";
+		result.m_outfit = "Default";
+		if (mod.filename() == "single") {
+			result.m_variants = { { "Jacket", { "On", "Off" } }, { "Hair", { "Long", "Short" } } };
+			return result;
+		}
+		result.m_variants = {
+			{ "Wardrobe", { "Everyday: Custom", "Everyday: Frostveil", "Everyday: Sapphire", "Everyday: Aurora",
+				"Swim: Frostveil", "Swim: Sapphire", "Honor: Custom", "Honor: Frostveil", "Honor: Sapphire", "Honor: Aurora" } },
+			{ "Upper", { "Full outfit", "Fur and sleeves off", "Cape off", "Sash off", "Bikini top", "Off" }, 0, 1, 0x41 },
+			{ "Skirt", { "Full", "Narrow train", "Short", "Off" }, 0, 2, 0x41 },
+			{ "Underwear", { "Original", "Ice Star", "Sapphire bottom", "Off" }, 0, 3, 0x41 },
+			{ "Sapphire top", { "On", "Off" }, 0, 4, 0x124 },
+			{ "Sapphire bottom", { "On", "Off" }, 0, 5, 0x124 },
+			{ "Arms & gloves", { "Gloves and wraps", "Gloves only", "Wraps only", "Bare arms" }, 3, 6, 0x1f7 },
+			{ "Stockings", { "With trim", "Plain", "Off" }, 2, 7, 0x1f7 },
+			{ "Shoes", { "On", "Off" }, 1, 8, 0x1f7 },
+			{ "Accessories", { "All", "Bow and jewelry", "Jewelry", "None", "Bow", "Crown and bow", "Crown", "Crown and jewelry" }, 3, 9, 0x1f7 },
+			{ "Ears", { "On", "Off" } }
+		};
+		return result;
+	}
+
+	// only read these after update has joined the worker
+	std::vector<s_convert_request> conversions;
+	std::vector<s_library_request> rebuilds;
+
+	s_convert_result wardrobe_convert(const s_convert_request& request, const progress_callback&, std::stop_token cancel) {
+		conversions.push_back(request);
+		const auto info = wardrobe_inspection(request.m_mod, request.m_game, cancel);
+		s_manifest model;
+		model.m_app = "0.2.0";
+		model.m_name = request.m_name;
+		model.m_version = request.m_game_version;
+		model.m_edition = request.m_edition;
+		model.m_index_sha256 = std::string(64, 'b');
+		model.m_character_id = info.m_character_id;
+		model.m_character = info.m_character;
+		model.m_outfit_id = info.m_outfit_id;
+		model.m_outfit = info.m_outfit;
+		model.m_prefab_hashes = { 0xaaaa };
+		for (size_t i = 0; i < info.m_variants.size(); ++i) {
+			const auto& row = info.m_variants[i];
+			if (row.applies_to(request.m_options.at(0)))
+				model.m_variants.emplace_back(row.m_name, row.m_options.at(request.m_options.at(i)));
+		}
+		byte_buffer block;
+		for (const auto option : request.m_options)
+			block.push_back(static_cast<uint8_t>(option));
+		model.m_files = { { "model.blk", block.size(), sha256(block) } };
+		model.m_bundles = { { 11, "mesh", 0, block.size(), 1, 70, 900, 80, {} } };
+		std::ofstream(request.m_output / model_name, std::ios::binary).write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(block.size()));
+		std::ofstream(request.m_output / manifest_name, std::ios::binary) << manifest_text(model);
+		return { convert_status::done, { { problem_kind::not_supported, {}, 0, {}, false, "Synthetic warning." } } };
+	}
+
+	s_library_result wardrobe_library(const s_library_request& request, const progress_callback&, std::stop_token) {
+		rebuilds.push_back(request);
+		s_library_result result;
+		result.m_status = convert_status::done;
+		result.m_changed = true;
+		result.m_bytes = request.m_reviewed_bytes.value_or(library_host_bytes + 11);
+		result.m_file = "aaaaaaaa.blk";
+		result.m_sha256 = std::string(64, 'a');
+		return result;
+	}
+
+	s_converter wardrobe_converter(const fs::path& root) {
+		conversions.clear();
+		rebuilds.clear();
+		fs::create_directories(root / "scripts" / "rt_genshin");
+		fs::create_directories(root / "mod");
+		invented_game(root);
+		return { wardrobe_inspection, wardrobe_convert, nullptr, nullptr, { "7.3.0" }, wardrobe_library };
+	}
+
+	bool wardrobe_idle(c_session& session) {
+		const bool idle = run_until(session, [&] { return !session.busy(); });
+		CHECK(idle);
+		return idle;
+	}
+
+	bool open_wardrobe(c_session& session, const fs::path& root, const char* mod = "mod") {
+		session.choose_game(root / "game");
+		session.open_mod(root / mod);
+		if (!wardrobe_idle(session))
+			return false;
+		const auto& status = session.status();
+		CHECK(status.m_scripts.m_path == root / "scripts" && status.m_scripts.m_state == folder_state::good);
+		CHECK(status.m_mod_state == mod_state::ready && status.m_wardrobe_available && status.m_convert_off.empty());
+		return status.m_wardrobe_available;
+	}
+
+	const std::vector<int> day{ 0, 2, 1, 3, 0, 0, 1, 0, 1, 7, 1 };
+	const std::vector<int> swim{ 5, 0, 0, 0, 1, 0, 2, 1, 0, 4, 0 };
+
+	bool same_options(const std::vector<uint32_t>& chosen, const std::vector<int>& expected) {
+		return std::ranges::equal(chosen, expected, std::cmp_equal<uint32_t, int>);
+	}
+
+	void save_preset(c_session& session, const char* name, const std::vector<int>& options) {
+		session.form().m_options = options;
+		session.form().m_preset_name = name;
+		session.wardrobe_action(action::preset_save);
+	}
+}
+
+TEST(session_wardrobe_presets) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	auto& form = session.form();
+	auto& plan = form.m_wardrobe;
+	auto& presets = plan.m_presets;
+	const auto& status = session.status();
+	CHECK(plan.m_character_id == "anastasya" && plan.m_outfit_id == "default" && presets.empty());
+	save_preset(session, "  City  ", day);
+	save_preset(session, "city", swim);
+	auto other = day;
+	other[1] = 4;
+	save_preset(session, "Evening", other);
+	CHECK(presets.size() == 3);
+	if (presets.size() != 3)
+		return;
+	CHECK(presets[0].m_name == "City" && presets[0].m_contexts == std::vector<std::string>{ "everyday" } && presets[0].m_selected);
+	CHECK(presets[1].m_contexts == std::vector<std::string>{ "swimming" } && presets[2].m_contexts == std::vector<std::string>{ "everyday" });
+	CHECK(presets[0].m_id == "city" && presets[1].m_id == "city_2" && presets[1].m_name == "city");
+	CHECK(same_options(presets[0].m_options, day) && same_options(presets[1].m_options, swim));
+
+	const auto before = plan;
+	save_preset(session, "CITY", other);
+	CHECK(status.m_convert_state == convert_state::failed && plan == before);
+	session.wardrobe_action(action::preset_preview, 2);
+	form.m_preset_name = "cItY";
+	session.wardrobe_action(action::preset_update, 2);
+	CHECK(status.m_convert_state == convert_state::failed && plan == before);
+	session.wardrobe_action(action::preset_preview, 1);
+	form.m_options.at(0) = -1;
+	session.wardrobe_action(action::preset_update, 1);
+	CHECK(status.m_convert_state == convert_state::failed && plan == before);
+	session.wardrobe_action(action::preset_remove, -1);
+	session.wardrobe_action(action::preset_preview, 3);
+	CHECK(plan == before && form.m_options.at(0) == -1);
+	if (plan != before)
+		return;
+
+	auto ceremony = day;
+	ceremony[0] = 6;
+	save_preset(session, "Formal", ceremony);
+	CHECK(presets.size() == 4 && presets[3].m_contexts == std::vector<std::string>{ "honor" });
+	session.wardrobe_action(action::preset_remove, 3);
+	CHECK(plan == before);
+	if (plan != before)
+		return;
+
+	CHECK(set_preset_context(plan, 0, "combat", true));
+	CHECK(set_preset_context(plan, 0, "honor", true));
+	plan.m_defaults = { { "everyday", "city" }, { "combat", "city" }, { "honor", "city" }, { "swimming", "city_2" } };
+	auto expected_defaults = plan.m_defaults;
+	expected_defaults.erase("everyday");
+	CHECK(set_preset_context(plan, 0, "everyday", false));
+	CHECK(plan.m_defaults == expected_defaults);
+	CHECK(presets[0].m_contexts.size() == 2 && presets[0].has_context("combat") && presets[0].has_context("honor"));
+	CHECK(same_options(presets[0].m_options, day));
+	const auto assigned = plan;
+	session.wardrobe_action(action::preset_preview, 0);
+	CHECK(plan == assigned && form.m_options == day && form.m_preset_name == "City");
+	form.m_preset_name = "Ceremony";
+	session.wardrobe_action(action::preset_update, 0);
+	auto renamed = assigned;
+	renamed.m_presets[0].m_name = "Ceremony";
+	CHECK(plan == renamed);
+	form.m_options = ceremony;
+	session.wardrobe_action(action::preset_update, 0);
+	renamed.m_presets[0].m_options[0] = 6;
+	CHECK(plan == renamed);
+	if (plan != renamed)
+		return;
+	presets[2].m_selected = false;
+	const auto saved = plan;
+	session.wardrobe_action(action::wardrobe_save);
+	CHECK(status.m_convert_message.m_level == message_level::good && !session.busy());
+	session.wardrobe_action(action::preset_remove, 0);
+	CHECK(presets.size() == 2 && presets[0].m_name == "city" && !plan.m_defaults.contains("honor") && !plan.m_defaults.contains("combat"));
+	expected_defaults.erase("combat");
+	expected_defaults.erase("honor");
+	CHECK(plan.m_defaults == expected_defaults);
+	const auto dirty = plan;
+	const auto serial = status.m_mod_serial;
+	session.open_mod(root / "mod");
+	CHECK(!session.busy() && status.m_mod_serial == serial && status.m_draft_dirty && plan == dirty);
+	CHECK(status.m_convert_message.m_level == message_level::warning);
+	session.wardrobe_action(action::wardrobe_discard_draft);
+	CHECK(!status.m_draft_dirty && plan == saved);
+	session.open_mod(root / "mod");
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_mod_serial != serial);
+	CHECK(plan == saved && conversions.empty() && rebuilds.empty() && status.m_models.empty());
+	session.wardrobe_action(action::preset_preview, 0);
+	CHECK(form.m_options == ceremony && form.m_preset_name == "Ceremony" && plan == saved);
+	session.wardrobe_action(action::preset_preview, 1);
+	CHECK(form.m_options == swim && form.m_preset_name == "city");
+}
+
+TEST(session_wardrobe_draft_ids) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	fs::create_directories(root / "shenhe");
+	fs::create_directories(root / "festival");
+	auto converter = wardrobe_converter(root);
+	converter.m_inspect = [](const fs::path& mod, const fs::path& game, std::stop_token cancel) {
+		auto found = wardrobe_inspection(mod, game, cancel);
+		if (mod.filename() == "festival") {
+			found.m_outfit_id = "festival";
+			found.m_outfit = "Festival";
+		}
+		return found;
+	};
+	c_session session(converter, root / "scripts");
+	auto& plan = session.form().m_wardrobe;
+	if (!open_wardrobe(session, root))
+		return;
+	CHECK(plan.m_character_id == "anastasya" && plan.m_outfit_id == "default" && plan.m_id == "anastasya_layers");
+	if (!open_wardrobe(session, root, "shenhe"))
+		return;
+	const auto shenhe = plan.m_id;
+	CHECK(plan.m_character_id == "shenhe" && plan.m_outfit_id == "default");
+	CHECK(is_id(shenhe) && shenhe.size() <= 64 && shenhe != "anastasya_layers");
+	if (!open_wardrobe(session, root, "festival"))
+		return;
+	const auto festival = plan.m_id;
+	CHECK(plan.m_character_id == "anastasya" && plan.m_outfit_id == "festival");
+	CHECK(is_id(festival) && festival.size() <= 64 && festival != "anastasya_layers" && festival != shenhe);
+	if (!open_wardrobe(session, root, "shenhe"))
+		return;
+	CHECK(plan.m_id == shenhe);
+
+	// older drafts used the same id even for other characters
+	save_preset(session, "City", day);
+	plan.m_id = "anastasya_layers";
+	const auto saved = plan;
+	session.wardrobe_action(action::wardrobe_save);
+	CHECK(session.status().m_convert_message.m_level == message_level::good);
+	if (!open_wardrobe(session, root, "festival"))
+		return;
+	CHECK(plan.m_id == festival && plan.m_presets.empty());
+	if (open_wardrobe(session, root, "shenhe"))
+		CHECK(plan == saved && plan.m_presets.size() == 1 && conversions.empty() && rebuilds.empty());
+}
+
+TEST(session_wardrobe_duplicate_ids) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	auto& plan = session.form().m_wardrobe;
+	save_preset(session, "City", day);
+	save_preset(session, "Lake", swim);
+	CHECK(plan.m_presets.size() == 2);
+	if (plan.m_presets.size() != 2)
+		return;
+	const auto saved = plan;
+	session.wardrobe_action(action::wardrobe_save);
+	CHECK(status.m_convert_message.m_level == message_level::good);
+
+	// different contexts still share the same model folder namespace
+	plan.m_presets[1].m_id = plan.m_presets[0].m_id;
+	session.wardrobe_action(action::wardrobe_save);
+	CHECK(status.m_convert_state == convert_state::failed);
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::failed && !status.m_wardrobe_review && conversions.empty() && rebuilds.empty());
+	CHECK(status.m_wardrobe_step == wardrobe_step::none);
+	const auto invalid = plan;
+	session.open_mod(root / "mod");
+	CHECK(!session.busy() && status.m_draft_dirty && plan == invalid);
+	session.wardrobe_action(action::wardrobe_discard_draft);
+	CHECK(!status.m_draft_dirty && plan == saved);
+	session.open_mod(root / "mod");
+	if (wardrobe_idle(session))
+		CHECK(plan == saved);
+}
+
+TEST(session_wardrobe_without_honor) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	fs::create_directories(root / "shenhe");
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root, "shenhe"))
+		return;
+	const auto& status = session.status();
+	auto& form = session.form();
+	auto& plan = form.m_wardrobe;
+	save_preset(session, "City", day);
+	CHECK(plan.m_character_id == "shenhe" && plan.m_presets.size() == 1 && !plan.m_defaults.contains("honor"));
+	if (plan.m_presets.size() != 1)
+		return;
+	CHECK(plan.m_presets[0].m_contexts == std::vector<std::string>{ "everyday" });
+	const auto original = plan;
+	CHECK(!set_preset_context(plan, 0, "honor", true) && plan == original);
+	for (int slot = 6; slot <= 9; ++slot) {
+		auto options = day;
+		options[0] = slot;
+		save_preset(session, "Formal", options);
+		CHECK(status.m_convert_state == convert_state::failed && plan == original);
+		session.wardrobe_action(action::preset_update, 0);
+		CHECK(status.m_convert_state == convert_state::failed && plan == original);
+	}
+	if (plan != original)
+		return;
+
+	// neither an unsupported assignment nor a baked transformation can be exported on its own
+	const auto refused = [&] {
+		session.wardrobe_action(action::wardrobe_prepare);
+		if (!wardrobe_idle(session))
+			return false;
+		CHECK(status.m_convert_state == convert_state::failed && !status.m_wardrobe_review && conversions.empty() && rebuilds.empty());
+		return !status.m_wardrobe_review;
+	};
+	session.wardrobe_action(action::preset_preview, 0);
+	CHECK(status.m_convert_state == convert_state::idle && form.m_options == day && form.m_preset_name == "City");
+	plan.m_presets[0].m_contexts.push_back("honor");
+	if (!refused())
+		return;
+	plan = original;
+	auto legacy = plan.m_presets[0];
+	legacy.m_id = "legacy";
+	legacy.m_name = "Legacy";
+	legacy.m_options[0] = 9;
+	plan.m_presets.push_back(legacy);
+	session.wardrobe_action(action::preset_preview, 0);
+	session.wardrobe_action(action::preset_preview, 1);
+	CHECK(status.m_convert_state == convert_state::failed && form.m_options == day && form.m_preset_name == "City");
+	if (!refused())
+		return;
+
+	plan.m_presets[1].m_contexts = { "honor" };
+	plan.m_presets[1].m_selected = false;
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_wardrobe_review && conversions.size() == 1 && conversions[0].m_name == "City" && same_options(conversions[0].m_options, day));
+	session.wardrobe_action(action::wardrobe_discard);
+	CHECK(!status.locked() && rebuilds.empty() && status.m_models.empty());
+}
+
+TEST(session_wardrobe_scripts) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root);
+	session.choose_game(root / "game");
+	session.open_mod(root / "mod");
+	if (!wardrobe_idle(session))
+		return;
+	const auto& status = session.status();
+	auto& form = session.form();
+	CHECK(status.m_scripts.m_state == folder_state::empty && status.m_wardrobe_available);
+	save_preset(session, "City", day);
+	form.m_wardrobe.m_name = "My outfits";
+	form.m_preset_name = "Next look";
+	const auto first = form.m_wardrobe;
+	CHECK(first.m_presets.size() == 1);
+	session.wardrobe_action(action::wardrobe_save);
+	CHECK(status.m_convert_state == convert_state::failed);
+	session.choose_scripts(root / "scripts");
+	session.update();
+	CHECK(status.m_scripts.m_state == folder_state::good && status.m_scripts.m_path == root / "scripts");
+	CHECK(form.m_wardrobe == first && form.m_preset_name == "Next look" && form.m_options == day);
+
+	save_preset(session, "Lake", swim);
+	form.m_wardrobe.m_name = "Travel outfits";
+	form.m_preset_name = "Evening";
+	const auto draft = form.m_wardrobe;
+	CHECK(draft.m_presets.size() == 2);
+	const auto fresh = root / "fresh";
+	fs::create_directories(fresh / "rt_genshin");
+	session.choose_scripts(fresh);
+	session.update();
+	CHECK(status.m_scripts.m_state == folder_state::good && status.m_scripts.m_path == fresh);
+	CHECK(form.m_wardrobe == draft && form.m_preset_name == "Evening" && form.m_options == swim);
+	session.wardrobe_action(action::wardrobe_save);
+	CHECK(status.m_convert_message.m_level == message_level::good);
+	session.open_mod(root / "mod");
+	if (wardrobe_idle(session))
+		CHECK(form.m_wardrobe == draft && conversions.empty() && rebuilds.empty());
+}
+
+TEST(session_wardrobe_published_bytes) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	auto converter = wardrobe_converter(root);
+	converter.m_library = [](const s_library_request& request, const progress_callback& progress, std::stop_token cancel) {
+		auto result = wardrobe_library(request, progress, cancel);
+		// review counts the old model too, but the builder leaves it out
+		if (request.m_wardrobe)
+			result.m_bytes = library_host_bytes + swim.size();
+		return result;
+	};
+	c_session session(converter, root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	session.form().m_name = "Old model";
+	session.form().m_options = day;
+	session.convert();
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::done && status.m_models.size() == 1);
+	save_preset(session, "Lake", swim);
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return;
+	const auto bound = status.m_wardrobe_bytes;
+	CHECK(status.m_wardrobe_review && bound == library_host_bytes + day.size() + swim.size());
+	session.wardrobe_action(action::wardrobe_publish);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(rebuilds.size() == 2 && rebuilds.back().m_wardrobe && rebuilds.back().m_reviewed_bytes == bound);
+	CHECK(status.m_convert_state == convert_state::done && !status.m_wardrobe_review);
+	CHECK(status.m_wardrobe_bytes == library_host_bytes + swim.size() && status.m_wardrobe_bytes < bound);
+	CHECK(status.m_wardrobe_step == wardrobe_step::complete);
+	session.convert();
+	CHECK(status.m_ask_replace && status.m_wardrobe_step == wardrobe_step::none && status.m_convert_message.m_text.empty());
+	session.answer_replace(false);
+}
+
+TEST(session_wardrobe_publish) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	CHECK(status.m_wardrobe_step == wardrobe_step::none);
+	save_preset(session, "City", day);
+	auto other = day;
+	other[9] = 1;
+	save_preset(session, "Evening", other);
+	save_preset(session, "Lake", swim);
+	auto& plan = session.form().m_wardrobe;
+	CHECK(plan.m_presets.size() == 3);
+	if (plan.m_presets.size() != 3)
+		return;
+	plan.m_presets[1].m_selected = false;
+	CHECK(set_preset_context(plan, 0, "combat", true));
+	CHECK(set_preset_context(plan, 0, "honor", true));
+	CHECK(set_preset_context(plan, 2, "combat", true));
+	plan.m_defaults["everyday"] = plan.m_presets[0].m_id;
+	plan.m_defaults["combat"] = plan.m_presets[2].m_id;
+	plan.m_defaults["swimming"] = plan.m_presets[2].m_id;
+	session.form().m_options = other; // the live preview is not checked for export
+	session.wardrobe_action(action::wardrobe_prepare);
+	CHECK(session.busy() && status.locked());
+	CHECK(status.m_wardrobe_step == wardrobe_step::preparing && !status.m_wardrobe_review);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_wardrobe_review && status.locked() && !status.m_wardrobe_notes.empty());
+	CHECK(status.m_wardrobe_step == wardrobe_step::none);
+	const auto warnings = status.m_wardrobe_notes;
+	CHECK(status.m_wardrobe_removal_count == 0);
+	const auto bytes = status.m_wardrobe_bytes;
+	CHECK(bytes == library_host_bytes + day.size() + swim.size());
+	CHECK(conversions.size() == 2 && rebuilds.empty() && status.m_models.empty());
+	for (const auto& request : conversions)
+		CHECK(request.m_mod == root / "mod" && request.m_game == root / "game" && request.m_game_version == "7.3.0");
+	CHECK(std::ranges::any_of(conversions, [](const auto& r) { return r.m_name == "City" && same_options(r.m_options, day); }));
+	CHECK(std::ranges::any_of(conversions, [](const auto& r) { return r.m_name == "Lake" && same_options(r.m_options, swim); }));
+	session.convert();
+	session.open_mod(root / "different");
+	session.wardrobe_action(action::preset_remove, 0);
+	CHECK(!session.busy() && status.m_mod_folder == root / "mod" && plan.m_presets.size() == 3);
+	session.wardrobe_action(action::wardrobe_publish);
+	CHECK(status.m_wardrobe_step == wardrobe_step::publishing && !status.m_wardrobe_review && status.locked());
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::done && !status.m_wardrobe_review && !status.locked());
+	CHECK(status.m_wardrobe_step == wardrobe_step::complete && status.m_wardrobe_notes == warnings);
+	CHECK(status.m_convert_message.m_text == "Wardrobe exported. The library is updated. Reload the character to use it.");
+	CHECK(status.m_models.size() == 2 && conversions.size() == 2 && rebuilds.size() == 1);
+	CHECK(std::ranges::any_of(status.m_models, [](const auto& row) { return row.m_model.m_manifest.m_name == "City"; }));
+	CHECK(std::ranges::any_of(status.m_models, [](const auto& row) { return row.m_model.m_manifest.m_name == "Lake"; }));
+	CHECK(!rebuilds.empty() && rebuilds[0].m_wardrobe && rebuilds[0].m_reviewed_bytes == bytes);
+	if (!rebuilds.empty() && rebuilds[0].m_wardrobe) {
+		const auto& entry = *rebuilds[0].m_wardrobe;
+		CHECK(rebuilds[0].m_scripts == root / "scripts" && rebuilds[0].m_game == root / "game");
+		CHECK(entry.m_id == plan.m_id && entry.m_presets.size() == 2 && entry.m_contexts.size() == 4);
+		const auto context_is = [&](const char* context, const char* id, const std::vector<std::string>& choices) {
+			const auto group = std::ranges::find(entry.m_contexts, context, &s_wardrobe_context::m_id);
+			return group != entry.m_contexts.end() && group->m_default == id && group->m_presets == choices;
+		};
+		CHECK(context_is("everyday", "city", { "city" }));
+		CHECK(context_is("combat", "lake", { "city", "lake" }));
+		CHECK(context_is("swimming", "lake", { "lake" }));
+		CHECK(context_is("honor", "@original", { "@original", "city" }));
+	}
+	session.wardrobe_action(action::wardrobe_publish);
+	CHECK(!session.busy());
+	CHECK(status.m_wardrobe_step == wardrobe_step::complete);
+	session.open_mod(root / "mod");
+	CHECK(status.m_wardrobe_step == wardrobe_step::none);
+	wardrobe_idle(session);
+}
+
+TEST(session_wardrobe_publish_failure) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	auto converter = wardrobe_converter(root);
+	converter.m_library = [](const s_library_request& request, const progress_callback& progress, std::stop_token cancel) {
+		if (rebuilds.empty()) {
+			rebuilds.push_back(request);
+			s_library_result failed;
+			failed.m_problems.push_back({ problem_kind::no_access, {}, 0, {}, true, "Could not update the library." });
+			return failed;
+		}
+		auto result = wardrobe_library(request, progress, cancel);
+		result.m_restart = true;
+		return result;
+	};
+	c_session session(converter, root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	save_preset(session, "City", day);
+	const auto original = session.form().m_wardrobe;
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		session.wardrobe_action(action::wardrobe_prepare);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(status.m_wardrobe_review && status.m_wardrobe_step == wardrobe_step::none);
+		session.wardrobe_action(action::wardrobe_publish);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(!status.locked() && !status.m_wardrobe_review && session.form().m_wardrobe == original);
+		if (!attempt) {
+			CHECK(status.m_convert_state == convert_state::failed && status.m_wardrobe_step == wardrobe_step::none);
+			CHECK(status.m_models.empty() && !status.m_wardrobe_bytes && rebuilds.size() == 1);
+			session.wardrobe_action(action::wardrobe_publish);
+			CHECK(!session.busy());
+		}
+	}
+	CHECK(status.m_wardrobe_step == wardrobe_step::complete && status.m_models.size() == 1 && rebuilds.size() == 2);
+	CHECK(status.m_convert_message.m_text.find("Restart the game") != std::string::npos);
+	CHECK(set_preset_context(session.form().m_wardrobe, 0, "combat", true));
+	session.update();
+	CHECK(status.m_draft_dirty && status.m_wardrobe_step == wardrobe_step::none && !status.m_wardrobe_bytes);
+	CHECK(status.m_convert_message.m_text.empty() && status.m_wardrobe_notes.empty());
+}
+
+TEST(session_wardrobe_review) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	save_preset(session, "City", day);
+	auto& plan = session.form().m_wardrobe;
+	const auto prepare = [&] {
+		session.wardrobe_action(action::wardrobe_prepare);
+		if (!wardrobe_idle(session))
+			return false;
+		CHECK(status.m_wardrobe_review && status.m_wardrobe_bytes && !conversions.empty());
+		return status.m_wardrobe_review && !conversions.empty();
+	};
+	const auto discarded = [&] {
+		CHECK(!status.m_wardrobe_review && !status.locked() && !status.m_wardrobe_bytes && status.m_wardrobe_notes.empty());
+		CHECK(status.m_wardrobe_step == wardrobe_step::none);
+		CHECK(!fs::exists(conversions.back().m_output) && status.m_models.empty() && rebuilds.empty());
+	};
+	if (!prepare())
+		return;
+	const auto original = plan;
+	session.wardrobe_action(action::wardrobe_discard_draft);
+	CHECK(status.m_wardrobe_review && plan == original);
+	session.wardrobe_action(action::wardrobe_discard);
+	session.wardrobe_action(action::wardrobe_publish);
+	if (!wardrobe_idle(session))
+		return;
+	discarded();
+	CHECK(plan == original);
+	CHECK(status.m_convert_state == convert_state::cancelled && status.m_convert_message.m_text.find("Nothing was published") != std::string::npos);
+
+	// the page can change a checkbox and send Publish in the same frame, before update
+	if (!prepare())
+		return;
+	plan.m_presets.at(0).m_selected = false;
+	session.wardrobe_action(action::wardrobe_publish);
+	CHECK(!session.busy());
+	if (!wardrobe_idle(session))
+		return;
+	discarded();
+	CHECK(status.m_convert_state == convert_state::failed);
+	session.wardrobe_action(action::wardrobe_prepare);
+	CHECK(!session.busy() && status.m_convert_state == convert_state::failed);
+	plan = original;
+	if (!prepare())
+		return;
+	CHECK(set_preset_context(plan, 0, "combat", true));
+	session.wardrobe_action(action::wardrobe_publish);
+	CHECK(!session.busy());
+	if (!wardrobe_idle(session))
+		return;
+	discarded();
+	CHECK(status.m_convert_state == convert_state::failed && plan.m_presets.at(0).has_context("combat"));
+
+	plan = original;
+	if (!prepare())
+		return;
+	plan.m_presets.at(0).m_options.at(9) = 2;
+	session.update();
+	discarded();
+	CHECK(status.m_convert_state == convert_state::failed);
+
+	if (!prepare())
+		return;
+	std::ofstream(root / "mod" / "added.ini") << "changed after review";
+	session.wardrobe_action(action::wardrobe_publish);
+	if (!wardrobe_idle(session))
+		return;
+	discarded();
+	CHECK(status.m_convert_state == convert_state::failed);
+	if (!prepare())
+		return;
+	session.cancel_for_close();
+	session.wardrobe_action(action::wardrobe_prepare);
+	CHECK(!session.busy());
+	if (wardrobe_idle(session))
+		discarded();
+}
+
+TEST(session_wardrobe_cancel) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	auto converter = wardrobe_converter(root);
+	static std::atomic<bool> entered, stopped;
+	converter.m_convert = [](const s_convert_request& request, const progress_callback&, std::stop_token cancel) {
+		conversions.push_back(request);
+		std::ofstream(request.m_output / model_name) << "partial";
+		entered = true;
+		for (int i = 0; i < 2000 && !cancel.stop_requested(); ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		stopped = cancel.stop_requested();
+		return s_convert_result{ convert_status::cancelled, {} };
+	};
+	c_session session(converter, root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	save_preset(session, "City", day);
+	save_preset(session, "Lake", swim);
+	const auto& status = session.status();
+	for (const bool closing : { false, true }) {
+		entered = false;
+		stopped = false;
+		conversions.clear();
+		session.wardrobe_action(action::wardrobe_prepare);
+		CHECK(run_until(session, [&] { return entered.load() || !session.busy(); }));
+		CHECK(entered && status.locked());
+		if (closing)
+			session.cancel_for_close();
+		else
+			session.cancel();
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(stopped && !status.m_wardrobe_review && !status.locked());
+		CHECK(status.m_wardrobe_step == wardrobe_step::none);
+		CHECK(conversions.size() == 1 && !fs::exists(conversions[0].m_output));
+		CHECK(status.m_models.empty() && rebuilds.empty());
+		if (!closing)
+			CHECK(status.m_convert_state == convert_state::cancelled && session.form().m_wardrobe.m_presets.size() == 2);
+	}
+}
+
+TEST(session_wardrobe_refresh_dirty) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	const auto serial = status.m_mod_serial;
+	save_preset(session, "City", day);
+	const auto draft = session.form().m_wardrobe;
+	fs::rename(root / "game", root / "away");
+	session.refresh();
+	session.update();
+	CHECK(status.m_game_state == game_state::unreadable && !status.m_convert_off.empty());
+	CHECK(status.m_mod_serial == serial && status.m_draft_dirty && session.form().m_wardrobe == draft);
+	CHECK(status.m_convert_message.m_level == message_level::warning && !fs::exists(models_folder(root / "scripts") / "_wardrobes"));
+	session.convert();
+	CHECK(!session.busy());
+	fs::rename(root / "away", root / "game");
+	session.refresh();
+	CHECK(status.m_game_state == game_state::found && status.m_mod_serial == serial && session.form().m_wardrobe == draft);
+	session.wardrobe_action(action::wardrobe_save);
+	CHECK(!status.m_draft_dirty && status.m_convert_message.m_level == message_level::good);
+	session.open_mod(root / "mod");
+	if (wardrobe_idle(session))
+		CHECK(status.m_mod_serial != serial && session.form().m_wardrobe == draft && conversions.empty() && rebuilds.empty());
+}
+
+TEST(session_wardrobe_titles) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	auto converter = wardrobe_converter(root);
+	fs::create_directories(root / "scripts" / "rt_sp");
+	converter.m_sp = { wardrobe_inspection, wardrobe_convert, nullptr, nullptr, {}, wardrobe_library };
+	c_session session(converter, root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	auto& form = session.form();
+	save_preset(session, "City", day);
+	const auto draft = form.m_wardrobe;
+	form.m_options = swim;
+	form.m_name = "Single model";
+	session.convert();
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::done && !status.m_wardrobe_review && form.m_wardrobe == draft);
+	CHECK(conversions.size() == 1 && conversions[0].m_name == "Single model" && same_options(conversions[0].m_options, swim));
+	CHECK(rebuilds.size() == 1 && !rebuilds[0].m_wardrobe && !rebuilds[0].m_reviewed_bytes);
+	CHECK(status.m_models.size() == 1 && status.m_models[0].m_has_source);
+
+	// even a fully wired inspector returning the same rows must not enable writes for another title
+	session.choose_game(invented_sp_game(root));
+	CHECK(status.m_games.at(status.m_game).m_id == game_id::genshin && status.m_draft_dirty && form.m_wardrobe == draft);
+	CHECK(status.m_convert_message.m_level == message_level::warning);
+	const auto other = read_game(root / "sp_game");
+	CHECK(other.has_value());
+	if (!other)
+		return;
+	session.select_game(s_session_test::add_game(session, *other));
+	CHECK(status.m_games.at(status.m_game).m_id == game_id::genshin && status.m_draft_dirty && form.m_wardrobe == draft);
+	session.wardrobe_action(action::wardrobe_discard_draft);
+	CHECK(!status.m_draft_dirty && form.m_wardrobe.m_presets.empty());
+	session.choose_game(root / "sp_game");
+	CHECK(status.m_game_state == game_state::found && status.m_games.at(status.m_game).m_id == game_id::silver_palace);
+	CHECK(!status.m_wardrobe_available && form.m_wardrobe.m_presets.empty());
+	session.open_mod(root / "mod");
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_mod_state == mod_state::ready && !status.m_wardrobe_available);
+	form.m_wardrobe = draft;
+	save_preset(session, "Lake", swim);
+	session.wardrobe_action(action::preset_remove, 0);
+	session.wardrobe_action(action::wardrobe_save);
+	session.wardrobe_action(action::wardrobe_prepare);
+	session.wardrobe_action(action::wardrobe_publish);
+	CHECK(!session.busy() && form.m_wardrobe == draft && !status.m_wardrobe_review);
+	if (wardrobe_idle(session))
+		CHECK(conversions.size() == 1 && rebuilds.size() == 1 && status.m_models.empty());
+}
+
+TEST(session_edit_preset) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	auto& form = session.form();
+	auto& plan = form.m_wardrobe;
+	auto saved = swim;
+	saved[1] = 4; // hidden until the user switches back to Custom
+	save_preset(session, "City", day);
+	save_preset(session, "Lake", saved);
+	CHECK(plan.m_presets.size() == 2);
+	if (plan.m_presets.size() != 2)
+		return;
+	CHECK(set_preset_context(plan, 1, "combat", true));
+	plan.m_presets[1].m_selected = false;
+	plan.m_defaults = { { "everyday", "city" }, { "combat", "lake" }, { "swimming", "lake" } };
+	const auto original = plan;
+	form.m_name = "Single model";
+	form.m_preset_name = "Unfinished";
+	form.m_options = day;
+	session.wardrobe_action(action::preset_edit, 1);
+	CHECK(status.m_editing_preset == "lake" && status.m_editing_model.empty());
+	CHECK(form.m_options == saved && form.m_preset_name == "Lake" && plan == original);
+	form.m_preset_name = "Discard";
+	form.m_options = swim;
+	session.convert();
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(!status.m_ask_replace && !status.m_wardrobe_review && conversions.empty() && status.m_editing_preset == "lake");
+	session.wardrobe_action(action::edit_cancel);
+	CHECK(status.m_editing_preset.empty() && plan == original);
+	CHECK(form.m_options == day && form.m_name == "Single model" && form.m_preset_name == "Unfinished");
+
+	session.wardrobe_action(action::preset_edit, 1);
+	CHECK(form.m_options == saved && form.m_preset_name == "Lake");
+	form.m_options.at(0) = -1;
+	session.wardrobe_action(action::edit_apply);
+	CHECK(plan == original && status.m_editing_preset == "lake" && status.m_convert_state == convert_state::failed);
+	if (plan != original)
+		return;
+	std::swap(plan.m_presets[0], plan.m_presets[1]); // the target is an ID, not the old index
+	form.m_options.at(0) = 0;
+	form.m_preset_name = "Shore";
+	auto expected = plan;
+	expected.m_presets[0].m_name = "Shore";
+	expected.m_presets[0].m_options[0] = 0;
+	session.wardrobe_action(action::edit_apply);
+	CHECK(status.m_editing_preset.empty() && plan == expected);
+	if (wardrobe_idle(session))
+		CHECK(conversions.empty() && rebuilds.empty() && status.m_models.empty());
+}
+
+TEST(session_edit_model) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	fs::create_directories(root / "single");
+	c_session session(wardrobe_converter(root), root / "scripts");
+	const auto& status = session.status();
+	auto& form = session.form();
+	session.choose_game(root / "game");
+	session.open_mod(root / "single");
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_mod_state == mod_state::ready && !status.m_wardrobe_available);
+	const std::vector<int> initial{ 1, 0 }, edited{ 1, 1 }, unrelated{ 0, 1 };
+	form.m_options = initial;
+	form.m_name = "Street";
+	session.convert();
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_models.size() == 1 && status.m_models[0].m_has_source);
+	if (status.m_models.size() != 1)
+		return;
+	const auto folder = status.m_models[0].m_model.m_folder;
+	form.m_options = unrelated;
+	form.m_name = "Other";
+	session.edit_model(0);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_editing_model == folder && status.m_editing_preset.empty());
+	CHECK(form.m_options == initial && form.m_name == "Street");
+	form.m_options = edited;
+	session.convert();
+	CHECK(!session.busy() && !status.m_ask_replace);
+	session.wardrobe_action(action::edit_cancel);
+	CHECK(status.m_editing_model.empty() && form.m_name == "Other" && form.m_options == unrelated);
+	session.edit_model(0);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(form.m_options == initial && form.m_name == "Street");
+	form.m_options = edited;
+	session.wardrobe_action(action::edit_apply);
+	CHECK(status.m_ask_replace && !session.busy());
+	session.answer_replace(false);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(!status.m_ask_replace && conversions.size() == 1 && rebuilds.size() == 1);
+	CHECK(status.m_editing_model == folder && form.m_options == edited);
+	session.wardrobe_action(action::edit_apply);
+	CHECK(status.m_ask_replace && !session.busy());
+	form.m_options = unrelated; // not what the confirmation was for
+	session.answer_replace(true);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::failed && !status.m_ask_replace && conversions.size() == 1);
+	form.m_options = edited;
+	session.wardrobe_action(action::edit_apply);
+	CHECK(status.m_ask_replace && !session.busy());
+	session.answer_replace(true);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::done && !status.m_ask_replace && status.m_editing_model.empty());
+	CHECK(conversions.size() == 2 && conversions.back().m_name == "Street" && same_options(conversions.back().m_options, edited));
+	CHECK(rebuilds.size() == 2 && !rebuilds.back().m_wardrobe);
+	const auto models = list_models(models_folder(root / "scripts"));
+	CHECK(models.size() == 1 && models[0].m_folder == folder && models[0].m_manifest.m_name == "Street");
+	CHECK(models.size() == 1 && models[0].m_manifest.m_variants.size() == 2 && models[0].m_manifest.m_variants[1].second == "Short");
+}
+
+static bool convert_street(c_session& session, const fs::path& root) {
+	if (!open_wardrobe(session, root))
+		return false;
+	session.form().m_name = "Street";
+	session.form().m_options = day;
+	session.convert();
+	if (!wardrobe_idle(session))
+		return false;
+	const auto& models = session.status().m_models;
+	CHECK(models.size() == 1 && models[0].m_model.m_manifest.m_variants.size() == 9);
+	return models.size() == 1;
+}
+
+TEST(session_edit_source) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	auto converter = wardrobe_converter(root);
+	fs::path folder;
+	{
+		c_session session(converter, root / "scripts");
+		if (!convert_street(session, root))
+			return;
+		folder = session.status().m_models[0].m_model.m_folder;
+	}
+	converter.m_inspect = [](const fs::path& mod, const fs::path& game, std::stop_token cancel) {
+		auto found = wardrobe_inspection(mod, game, cancel);
+		auto& choices = found.m_variants.at(1).m_options;
+		if (mod.filename() == "changed")
+			choices[2] = "No longer the same";
+		else
+			std::swap(choices[2], choices[3]);
+		return found;
+	};
+	for (const auto* name : { "shenhe", "changed" }) {
+		fs::create_directories(root / name);
+		c_session session(converter, root / "scripts");
+		session.choose_game(root / "game");
+		const auto& status = session.status();
+		session.edit_model(0, root / name);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(status.m_mod_folder == root / name && status.m_mod_state == mod_state::ready);
+		CHECK(status.m_editing_model.empty() && status.m_editing_preset.empty() && status.m_convert_state == convert_state::failed);
+		session.wardrobe_action(action::edit_apply);
+		CHECK(!session.busy() && !status.m_ask_replace);
+	}
+	c_session session(converter, root / "scripts");
+	session.choose_game(root / "game");
+	const auto& status = session.status();
+	CHECK(status.m_models.size() == 1 && !status.m_models[0].m_has_source);
+	session.edit_model(0);
+	CHECK(!session.busy() && status.m_editing_model.empty() && !status.m_models_message.m_text.empty());
+	session.edit_model(0, root / "mod");
+	if (!wardrobe_idle(session))
+		return;
+	auto restored = day;
+	restored[1] = 3; // Cape off moved in the original mod
+	CHECK(status.m_editing_model == folder && status.m_editing_preset.empty() && status.m_mod_folder == root / "mod");
+	CHECK(session.form().m_name == "Street" && session.form().m_options == restored);
+	session.wardrobe_action(action::edit_cancel);
+	CHECK(status.m_editing_model.empty() && conversions.size() == 1 && rebuilds.size() == 1);
+}
+
+TEST(session_edit_reinspect) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	auto converter = wardrobe_converter(root);
+	static std::atomic<int> inspections = 0;
+	inspections = 0;
+	converter.m_inspect = [](const fs::path& mod, const fs::path& game, std::stop_token cancel) {
+		auto found = wardrobe_inspection(mod, game, cancel);
+		if (++inspections > 1)
+			found.m_variants.at(1).m_options.at(2) = "Changed since conversion";
+		return found;
+	};
+	c_session session(converter, root / "scripts");
+	if (!convert_street(session, root))
+		return;
+	const auto& status = session.status();
+	const auto serial = status.m_mod_serial;
+	CHECK(inspections == 1 && status.m_mod == root / "mod");
+	save_preset(session, "City", day);
+	const auto draft = session.form().m_wardrobe;
+	session.edit_model(0, root / "mod");
+	CHECK(!session.busy() && inspections == 1 && status.m_mod_serial == serial && session.form().m_wardrobe == draft);
+	session.wardrobe_action(action::wardrobe_discard_draft);
+	CHECK(!status.m_draft_dirty);
+	session.edit_model(0, root / "mod");
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(inspections == 2 && status.m_mod_serial != serial && status.m_mod_state == mod_state::ready);
+	CHECK(status.m_convert_state == convert_state::failed && status.m_editing_model.empty() && status.m_editing_preset.empty());
+	CHECK(!status.m_ask_replace && conversions.size() == 1 && rebuilds.size() == 1);
+}
+
+TEST(session_edit_duplicate) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!convert_street(session, root))
+		return;
+	const auto& status = session.status();
+	const auto models = models_folder(root / "scripts");
+	const auto first = status.m_models[0].m_model.m_folder;
+	const auto copy = first.parent_path() / "other";
+	fs::copy(first, copy, fs::copy_options::recursive);
+	session.refresh();
+	const auto place = find_place(models, "anastasya", "Street");
+	CHECK(place.m_taken && status.m_models.size() == 2);
+	if (!place.m_taken || status.m_models.size() != 2)
+		return;
+	// pick the one a lookup by display name would NOT return
+	const int index = status.m_models[0].m_model.m_folder == place.m_folder ? 1 : 0;
+	const auto target = status.m_models[index].m_model.m_folder;
+	const auto before = read_file(place.m_folder / manifest_name, 1 << 20);
+	CHECK(before && target != place.m_folder);
+	session.edit_model(index);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_editing_model.empty() || status.m_editing_model == target);
+	session.form().m_options = swim;
+	session.wardrobe_action(action::edit_apply);
+	const bool confirmed = status.m_ask_replace;
+	CHECK(!session.busy() && (confirmed || status.m_convert_state == convert_state::failed));
+	session.answer_replace(true);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(read_file(place.m_folder / manifest_name, 1 << 20) == before);
+	CHECK(std::ranges::equal(read_file(place.m_folder / model_name, 64).value_or(""), day));
+	CHECK(std::ranges::equal(read_file(target / model_name, 64).value_or(""), confirmed ? swim : day));
+	CHECK(list_models(models).size() == 2 && conversions.size() == (confirmed ? 2u : 1u));
+}
+
+TEST(session_edit_rename) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(wardrobe_converter(root), root / "scripts");
+	if (!convert_street(session, root))
+		return;
+	const auto& status = session.status();
+	auto& form = session.form();
+	form.m_name = "Village";
+	form.m_options = swim;
+	session.convert();
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_models.size() == 2);
+	if (status.m_models.size() != 2)
+		return;
+	const auto village = status.m_models[1].m_model.m_folder;
+	const auto before = read_file(village / manifest_name, 1 << 20);
+	session.edit_model(0);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(before && form.m_name == "Street" && form.m_options == day && !status.m_editing_model.empty());
+	form.m_name = "Village";
+	session.wardrobe_action(action::edit_apply);
+	CHECK(status.m_convert_state == convert_state::failed && !status.m_ask_replace && !session.busy());
+	session.answer_replace(true);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(read_file(village / manifest_name, 1 << 20) == before);
+	CHECK(std::ranges::equal(read_file(village / model_name, 64).value_or(""), swim));
+	CHECK(list_models(models_folder(root / "scripts")).size() == 2);
+}
+
+TEST(session_edit_sp) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	auto converter = wardrobe_converter(root);
+	converter.m_sp = { wardrobe_inspection, wardrobe_convert, nullptr, nullptr, {}, wardrobe_library };
+	const std::string version = "12345678_ABCDEF01";
+	const auto folder = models_folder(root / "scripts", game_id::silver_palace) / "unit" / "sample";
+	sp_model(folder, version, sp::build_fingerprint(version));
+	c_session session(converter, root / "scripts");
+	session.choose_game(invented_sp_game(root));
+	const auto& status = session.status();
+	CHECK(status.m_models.size() == 1 && status.m_models[0].m_model.m_folder == folder);
+	session.edit_model(0, root / "mod");
+	CHECK(!session.busy() && status.m_mod.empty());
+	session.wardrobe_action(action::edit_apply);
+	if (wardrobe_idle(session)) {
+		CHECK(status.m_editing_model.empty() && status.m_editing_preset.empty() && !status.m_ask_replace);
+		CHECK(conversions.empty() && rebuilds.empty() && fs::exists(folder / manifest_name));
+	}
+}
+
+static s_converter publishing_converter(const fs::path& root) {
+	auto converter = wardrobe_converter(root);
+	converter.m_library = [](const s_library_request& request, const progress_callback& progress, std::stop_token cancel) {
+		rebuilds.push_back(request);
+		auto offline = request;
+		offline.m_game.clear();
+		offline.m_host.assign(library_host_bytes, 0xad);
+		offline.m_bundle_of = [](uint64_t hash) -> std::optional<uint32_t> {
+			if (hash == 0xaaaa)
+				return 84681u;
+			return std::nullopt;
+		};
+		return rebuild_library(offline, progress, cancel);
+	};
+	return converter;
+}
+
+static bool publish_edit_wardrobe(c_session& session) {
+	const auto& status = session.status();
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return false;
+	CHECK(status.m_wardrobe_review);
+	session.wardrobe_action(action::wardrobe_publish);
+	if (!wardrobe_idle(session))
+		return false;
+	CHECK(status.m_convert_state == convert_state::done && status.m_model_groups.size() == 1);
+	return status.m_convert_state == convert_state::done && status.m_model_groups.size() == 1;
+}
+
+TEST(session_edit_same_name) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(publishing_converter(root), root / "scripts");
+	if (!convert_street(session, root))
+		return;
+	const auto& status = session.status();
+	const auto ordinary = status.m_models[0].m_model.m_folder;
+	save_preset(session, "Street", swim);
+	save_preset(session, "Park", day);
+	if (!publish_edit_wardrobe(session))
+		return;
+	const auto plan = session.form().m_wardrobe;
+	const auto preset = ordinary.parent_path() / wardrobe_model_id(plan.m_id, "street");
+	const auto before = read_file(preset / manifest_name, 1 << 20);
+	const auto row = std::ranges::find_if(status.m_models, [&](const auto& item) { return item.m_model.m_folder == ordinary; });
+	CHECK(before && status.m_models.size() == 3 && row != status.m_models.end());
+	if (!before || row == status.m_models.end())
+		return;
+	session.edit_model(static_cast<int>(row - status.m_models.begin()));
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_editing_model == ordinary && status.m_editing_preset.empty() && !status.m_editing_group);
+	CHECK(session.form().m_name == "Street" && session.form().m_options == day);
+	auto edited = day;
+	edited[1] = 4;
+	session.form().m_options = edited;
+	session.wardrobe_action(action::edit_apply);
+	CHECK(status.m_ask_replace && !session.busy());
+	session.answer_replace(true);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::done && status.m_editing_model.empty());
+	CHECK(status.m_models.size() == 3 && status.m_model_groups.size() == 1 && session.form().m_wardrobe == plan);
+	CHECK(std::ranges::equal(read_file(ordinary / model_name, 64).value_or(""), edited));
+	CHECK(read_file(preset / manifest_name, 1 << 20) == before);
+	CHECK(std::ranges::equal(read_file(preset / model_name, 64).value_or(""), swim));
+}
+
+TEST(session_edit_remove) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	c_session session(publishing_converter(root), root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	auto winter = day;
+	winter[1] = 3;
+	save_preset(session, "Winter", winter);
+	save_preset(session, "Beach", swim);
+	save_preset(session, "Autumn", day);
+	if (!publish_edit_wardrobe(session))
+		return;
+	const auto& status = session.status();
+	const auto id = session.form().m_wardrobe.m_id;
+	CHECK(status.m_models.size() == 3 && status.m_models[1].m_model.m_manifest.m_name == "Beach");
+	CHECK(status.m_model_groups[0].m_indices == std::vector<int>({ 2, 1, 0 }));
+	session.remove(1);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_wardrobe_step == wardrobe_step::none && status.m_wardrobe_bytes == 0);
+	CHECK(rebuilds.size() == 2 && !rebuilds.back().m_wardrobe && status.m_library_message.m_level == message_level::good);
+	// the pre-rebuild catalog still lists Beach; no focus refresh should be needed afterwards
+	CHECK(status.m_models.size() == 2 && status.m_model_groups.size() == 1);
+	if (status.m_models.size() != 2 || status.m_model_groups.size() != 1)
+		return;
+	CHECK(status.m_model_groups[0].m_id == id && status.m_model_groups[0].m_indices == std::vector<int>({ 1, 0 }));
+	CHECK(status.m_models[1].m_model.m_folder.filename() == wardrobe_model_id(id, "winter"));
+	CHECK(status.m_models[0].m_model.m_folder.filename() == wardrobe_model_id(id, "autumn"));
+
+	// Beach is already gone. Only Winter will be removed by this export.
+	for (auto& preset : session.form().m_wardrobe.m_presets)
+		preset.m_selected = preset.m_id == "autumn";
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_wardrobe_review && status.m_wardrobe_removal_count == 1 && status.m_wardrobe_notes.size() > 1);
+	session.wardrobe_action(action::wardrobe_publish);
+	CHECK(!status.m_wardrobe_review && status.m_wardrobe_removal_count == 0);
+	if (wardrobe_idle(session))
+		CHECK(status.m_convert_state == convert_state::done && status.m_wardrobe_removal_count == 0);
+}
+
+TEST(session_edit_published) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	const auto converter = publishing_converter(root);
+	const auto models = models_folder(root / "scripts");
+	auto lake = swim;
+	lake[1] = 3; // not in the converted manifest
+	s_wardrobe_plan saved;
+	{
+		c_session session(converter, root / "scripts");
+		if (!open_wardrobe(session, root))
+			return;
+		const auto& status = session.status();
+		auto& plan = session.form().m_wardrobe;
+		save_preset(session, "City", day);
+		save_preset(session, "City", lake); // a different context, same label
+		save_preset(session, "Unpublished", day);
+		CHECK(plan.m_presets.size() == 3);
+		if (plan.m_presets.size() != 3)
+			return;
+		plan.m_presets[2].m_selected = false;
+		CHECK(set_preset_context(plan, 1, "combat", true));
+		plan.m_defaults = { { "combat", "city_2" }, { "swimming", "city_2" } };
+		saved = plan;
+		session.wardrobe_action(action::wardrobe_prepare);
+		if (!wardrobe_idle(session))
+			return;
+		s_problem problem;
+		CHECK(status.m_wardrobe_review && !load_wardrobe_plan(models, status.m_inspection, problem) && problem.m_text.empty());
+		session.wardrobe_action(action::wardrobe_publish);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(status.m_convert_state == convert_state::done && status.m_convert_message.m_level == message_level::good);
+		CHECK(status.m_models.size() == 2 && std::ranges::all_of(status.m_models, &s_model_row::m_has_source));
+		CHECK(load_wardrobe_plan(models, status.m_inspection, problem) == saved);
+	}
+	c_session reopened(converter, root / "scripts");
+	if (!open_wardrobe(reopened, root))
+		return;
+	const auto& status = reopened.status();
+	auto& form = reopened.form();
+	CHECK(form.m_wardrobe == saved);
+	const auto target = models / saved.m_character_id / wardrobe_model_id(saved.m_id, "city_2");
+	const auto row = std::ranges::find_if(status.m_models, [&](const auto& item) { return item.m_model.m_folder == target; });
+	CHECK(row != status.m_models.end() && !row->m_has_source);
+	if (row == status.m_models.end())
+		return;
+	reopened.edit_model(static_cast<int>(row - status.m_models.begin()));
+	if (!wardrobe_idle(reopened))
+		return;
+	CHECK(status.m_editing_model.empty() && status.m_editing_preset == "city_2");
+	CHECK(form.m_preset_name == "City" && form.m_options == lake);
+	form.m_preset_name = "Lake";
+	reopened.wardrobe_action(action::edit_apply);
+	saved.m_presets[1].m_name = "Lake";
+	CHECK(form.m_wardrobe == saved && !status.m_ask_replace && status.m_editing_preset.empty());
+	if (!wardrobe_idle(reopened))
+		return;
+	CHECK(conversions.size() == 2 && rebuilds.size() == 1 && rebuilds[0].m_wardrobe);
+
+	// older exports have only a catalog and the visible variant names
+	if (!fs::is_directory(models / "_wardrobes"))
+		return;
+	fs::rename(models / "_wardrobes", root / "drafts");
+	c_session legacy(converter, root / "scripts");
+	legacy.choose_game(root / "game");
+	const auto& rows = legacy.status().m_models;
+	const auto old = std::ranges::find_if(rows, [&](const auto& item) { return item.m_model.m_folder == target; });
+	CHECK(old != rows.end());
+	if (old == rows.end())
+		return;
+	legacy.edit_model(static_cast<int>(old - rows.begin()), root / "mod");
+	if (!wardrobe_idle(legacy))
+		return;
+	CHECK(legacy.status().m_editing_preset == "city_2" && legacy.status().m_editing_model.empty());
+	CHECK(legacy.form().m_options == swim && legacy.form().m_wardrobe.m_presets.size() == 2);
+}
+
+TEST(session_edit_group) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	const auto converter = publishing_converter(root);
+	const auto models = models_folder(root / "scripts");
+	auto winter = day;
+	winter[1] = 3;
+	s_wardrobe_plan published;
+	const auto check_group = [&](const s_status& status) {
+		CHECK(status.m_models.size() == 3 && status.m_model_groups.size() == 1);
+		if (status.m_models.size() != 3 || status.m_model_groups.size() != 1)
+			return;
+		const auto& group = status.m_model_groups[0];
+		CHECK(group.m_id == published.m_id && group.m_name == published.m_name);
+		CHECK(group.m_character_id == published.m_character_id && group.m_outfit_id == published.m_outfit_id);
+		// catalog order is Winter, Beach; the ordinary Street model sorts between them
+		CHECK(group.m_indices == std::vector<int>({ 2, 0 }));
+		CHECK(status.m_models[2].m_model.m_folder.filename() == wardrobe_model_id(published.m_id, "winter"));
+		CHECK(status.m_models[0].m_model.m_folder.filename() == wardrobe_model_id(published.m_id, "beach"));
+		CHECK(status.m_models[1].m_model.m_manifest.m_name == "Street");
+	};
+	{
+		c_session session(converter, root / "scripts");
+		if (!convert_street(session, root))
+			return;
+		const auto& status = session.status();
+		CHECK(status.m_model_groups.empty());
+		save_preset(session, "Winter", winter);
+		save_preset(session, "Beach", swim);
+		auto& plan = session.form().m_wardrobe;
+		CHECK(plan.m_presets.size() == 2);
+		if (plan.m_presets.size() != 2)
+			return;
+		plan.m_name = "Seasons";
+		plan.m_defaults = { { "everyday", "winter" }, { "swimming", "beach" } };
+		published = plan;
+		session.wardrobe_action(action::wardrobe_prepare);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(status.m_wardrobe_review);
+		session.wardrobe_action(action::wardrobe_publish);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(status.m_convert_state == convert_state::done);
+		check_group(status);
+		session.edit_group(0);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(status.m_editing_group && status.m_editing_preset.empty() && status.m_editing_model.empty());
+		CHECK(status.m_wardrobe_step == wardrobe_step::none);
+		session.edit_model(1);
+		session.convert();
+		CHECK(status.m_editing_group && status.m_editing_model.empty() && !status.m_ask_replace && !session.busy());
+		session.wardrobe_action(action::edit_cancel);
+		CHECK(!status.m_editing_group);
+		session.edit_model(1);
+		if (!wardrobe_idle(session))
+			return;
+		CHECK(!status.m_editing_group && status.m_models.size() == 3 && status.m_editing_model == status.m_models[1].m_model.m_folder);
+		CHECK(session.form().m_name == "Street" && session.form().m_options == day);
+		session.wardrobe_action(action::edit_cancel);
+		session.choose_game(invented_sp_game(root));
+		CHECK(status.m_games.at(status.m_game).m_id == game_id::silver_palace && status.m_model_groups.empty());
+		session.edit_group(0, root / "mod");
+		CHECK(!session.busy() && !status.m_editing_group && status.m_mod.empty());
+	}
+
+	CHECK(fs::is_directory(models / "_wardrobes"));
+	if (!fs::is_directory(models / "_wardrobes"))
+		return;
+	fs::rename(models / "_wardrobes", root / "drafts");
+	fs::create_directories(root / "shenhe");
+	c_session session(converter, root / "scripts");
+	session.choose_game(root / "game");
+	const auto& status = session.status();
+	check_group(status);
+	session.edit_group(0, root / "shenhe");
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_mod_folder == root / "shenhe" && status.m_convert_state == convert_state::failed);
+	CHECK(!status.m_editing_group && status.m_editing_preset.empty() && status.m_editing_model.empty());
+	session.edit_group(0, root / "mod");
+	if (!wardrobe_idle(session))
+		return;
+	auto& form = session.form();
+	CHECK(status.m_editing_group && status.m_editing_preset.empty() && status.m_editing_model.empty());
+	CHECK(status.m_mod_folder == root / "mod" && form.m_wardrobe == published);
+	session.wardrobe_action(action::preset_edit, 1);
+	CHECK(status.m_editing_group && status.m_editing_preset == "beach" && form.m_options == swim);
+	form.m_options = day;
+	session.wardrobe_action(action::edit_cancel);
+	CHECK(status.m_editing_group && status.m_editing_preset.empty() && form.m_wardrobe == published);
+	session.wardrobe_action(action::preset_edit, 0);
+	CHECK(status.m_editing_group && status.m_editing_preset == "winter" && form.m_options == winter);
+	form.m_options = day;
+	session.wardrobe_action(action::edit_apply);
+	published.m_presets.at(0).m_options.assign(day.begin(), day.end());
+	CHECK(status.m_editing_group && status.m_editing_preset.empty() && form.m_wardrobe == published);
+	session.wardrobe_action(action::edit_cancel);
+	CHECK(!status.m_editing_group && status.m_editing_preset.empty() && status.m_editing_model.empty());
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(!status.m_ask_replace && !status.m_wardrobe_review && conversions.size() == 3 && rebuilds.size() == 2);
+
+	session.edit_group(0);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_editing_group && form.m_wardrobe == published);
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_wardrobe_review && status.m_editing_group);
+	session.wardrobe_action(action::wardrobe_discard);
+	CHECK(status.m_editing_group && !status.locked() && form.m_wardrobe == published && rebuilds.size() == 2);
+	if (!publish_edit_wardrobe(session))
+		return;
+	CHECK(status.m_wardrobe_step == wardrobe_step::complete && !status.m_editing_group && !status.locked());
+	CHECK(form.m_wardrobe == published && rebuilds.size() == 3);
+	check_group(status);
+	form.m_wardrobe.m_defaults.erase("everyday");
+	session.update();
+	CHECK(status.m_draft_dirty && status.m_wardrobe_step == wardrobe_step::none && !status.m_wardrobe_bytes);
+	session.wardrobe_action(action::wardrobe_discard_draft);
+	CHECK(!status.m_draft_dirty && form.m_wardrobe == published);
+
+	const auto missing = models / published.m_character_id / wardrobe_model_id(published.m_id, "beach");
+	CHECK(fs::is_directory(missing));
+	if (!fs::is_directory(missing))
+		return;
+	fs::rename(missing, root / "moved");
+	session.refresh();
+	CHECK(status.m_models.size() == 2 && status.m_model_groups.empty());
+	session.edit_group(0);
+	CHECK(!session.busy() && !status.m_editing_group && status.m_editing_model.empty());
+}
+
+TEST(session_edit_draft_conflict) {
+	const auto root = fs::absolute(work);
+	if (!isolated_scripts(root))
+		return;
+	const auto converter = wardrobe_converter(root);
+	c_session session(converter, root / "scripts");
+	if (!open_wardrobe(session, root))
+		return;
+	const auto& status = session.status();
+	save_preset(session, "City", day);
+	session.wardrobe_action(action::wardrobe_prepare);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_wardrobe_review);
+	auto newer = session.form().m_wardrobe;
+	newer.m_name = "Saved by another session";
+	s_problem problem;
+	CHECK(save_wardrobe_plan(models_folder(root / "scripts"), newer, status.m_inspection, problem));
+	session.wardrobe_action(action::wardrobe_publish);
+	if (!wardrobe_idle(session))
+		return;
+	CHECK(status.m_convert_state == convert_state::done && status.m_models.size() == 1 && status.m_convert_message.m_level == message_level::warning);
+	CHECK(status.m_wardrobe_step == wardrobe_step::complete && !status.locked());
+	CHECK(status.m_convert_message.m_text.starts_with("Wardrobe exported.") && !status.m_wardrobe_notes.empty());
+	session.update();
+	CHECK(status.m_draft_dirty && status.m_wardrobe_step == wardrobe_step::complete && status.m_wardrobe_bytes);
+	session.form().m_wardrobe.m_presets.at(0).m_selected = false;
+	session.update();
+	CHECK(status.m_draft_dirty && status.m_wardrobe_step == wardrobe_step::none && !status.m_wardrobe_bytes);
+	CHECK(status.m_convert_message.m_text.empty() && status.m_wardrobe_notes.empty());
+	c_session reopened(converter, root / "scripts");
+	if (open_wardrobe(reopened, root))
+		CHECK(reopened.form().m_wardrobe == newer);
 }
 
 static void test_texts() {

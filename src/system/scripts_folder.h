@@ -39,6 +39,8 @@ namespace rt_meshtool {
 		network
 	};
 
+	folder_state check_directory(const std::filesystem::path& path); // local and absolute, with no links in any parent
+
 	struct s_scripts_folder {
 		std::filesystem::path m_path; // as chosen, or the parent that holds the scripts
 		folder_state m_state = folder_state::empty;

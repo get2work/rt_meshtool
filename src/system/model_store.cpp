@@ -10,6 +10,7 @@
 #include <tuple>
 
 #include "system/files.h"
+#include "system/wardrobe_store.h"
 
 namespace fs = std::filesystem;
 
@@ -143,6 +144,9 @@ namespace rt_meshtool {
 		const auto character = folder.parent_path();
 		if (!is_real_folder(models) || character.parent_path() != models || !is_ours(character) || !is_ours(folder) || !is_real_folder(character))
 			return store_result::refused;
+		std::optional<c_library_lock> writer;
+		if (id == game_id::genshin && !writer.emplace(models))
+			return store_result::in_use;
 		const auto result = patiently(patience, [&] { return delete_listed(folder, id); });
 		if (result == store_result::done)
 			RemoveDirectoryW(character.c_str()); // only if that was its last model
@@ -163,18 +167,39 @@ namespace rt_meshtool {
 		return is_plain_name(result) ? result : "model" + (result.empty() ? "" : "_" + result);
 	}
 
+	bool wardrobe_destination(const fs::path& folder, const s_wardrobe_catalog& catalog) {
+		const auto model = to_text(folder.filename());
+		constexpr std::string_view prefix = "wardrobe_";
+		if (model.size() == prefix.size() + 64 && _strnicmp(model.c_str(), prefix.data(), prefix.size()) == 0 &&
+			model.find_first_not_of("0123456" "789abcdefABCDEF", prefix.size()) == model.npos)
+			return true;
+		const auto character = to_text(folder.parent_path().filename());
+		for (const auto& entry : catalog.m_wardrobes)
+			if (_stricmp(character.c_str(), entry.m_character_id.c_str()) == 0)
+				for (const auto& preset : entry.m_presets)
+					if (_stricmp(model.c_str(), preset.m_model.c_str()) == 0)
+						return true;
+		return false;
+	}
+
 	s_model_place find_place(const fs::path& models, std::string_view character_id, std::string_view name, game_id id) {
 		if (!is_id(character_id))
 			return {};
 		const auto character = models / character_id;
-		for (const auto& folder : folders_in(character))
-			if (const auto manifest = is_ours(folder) ? read_manifest(folder) : std::nullopt; manifest && manifest->m_game_id == id && manifest->m_name == name)
+		const auto catalog = id == game_id::genshin ? model_wardrobes(models) : std::nullopt;
+		if (id == game_id::genshin && !catalog)
+			return {};
+		const auto reserved = [&](const fs::path& folder) { return catalog && wardrobe_destination(folder, *catalog); };
+		for (const auto& folder : folders_in(character)) {
+			const auto manifest = is_ours(folder) ? read_manifest(folder) : std::nullopt;
+			if (manifest && manifest->m_game_id == id && manifest->m_name == name && !reserved(folder))
 				return { folder, true };
+		}
 
 		const auto wanted = folder_name(name);
 		auto folder = character / wanted;
 		std::error_code ignored;
-		for (int number = 2; fs::exists(fs::symlink_status(folder, ignored)); ++number)
+		for (int number = 2; fs::exists(fs::symlink_status(folder, ignored)) || reserved(folder); ++number)
 			folder = character / (wanted + "_" + std::to_string(number));
 		return { folder, false };
 	}
@@ -217,6 +242,15 @@ namespace rt_meshtool {
 		if (!is_real_folder(models) || character.parent_path() != models || !is_ours(character) || !is_ours(place) ||
 			work.parent_path() != models || !work.filename().native().starts_with(work_prefix) || !is_real_folder(work) || !belongs_to(work, id))
 			return store_result::refused;
+		std::optional<c_library_lock> writer;
+		if (id == game_id::genshin) {
+			if (!writer.emplace(models))
+				return store_result::in_use;
+			// the catalog can change between the name lookup and the end of conversion
+			const auto catalog = model_wardrobes(models);
+			if (!catalog || wardrobe_destination(place, *catalog))
+				return store_result::refused;
+		}
 		CreateDirectoryW(character.c_str(), nullptr);
 		if (!is_real_folder(character))
 			return store_result::no_access;
@@ -237,6 +271,9 @@ namespace rt_meshtool {
 
 	void tidy_models(const fs::path& models, game_id id) {
 		if (!is_real_folder(models))
+			return;
+		std::optional<c_library_lock> writer;
+		if (id == game_id::genshin && !writer.emplace(models))
 			return;
 		for (const auto& folder : folders_in(models)) {
 			const auto name = folder.filename().native();

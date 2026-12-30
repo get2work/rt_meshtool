@@ -12,7 +12,7 @@ namespace rt_meshtool {
 				vector[0] = -vector[0];
 	}
 
-	std::optional<s_figure_shape> game_shape(const c_game& game, const s_prefab& prefab, const s_renderer& renderer) {
+	std::optional<s_figure_shape> game_shape(const c_game& game, const s_prefab& prefab, const s_renderer& renderer, uint32_t hidden) {
 		try {
 			const auto bundle = prefab.bundle_of(renderer.m_mesh);
 			require_data(bundle.has_value(), "a mesh is not where the prefab says");
@@ -21,15 +21,19 @@ namespace rt_meshtool {
 			require_data(object, "a mesh is not where the prefab says");
 			const auto mesh = parse_mesh(object->m_data);
 			s_figure_shape shape;
-			shape.m_positions = read_channel<3>(mesh, vertex_channel::position);
-			shape.m_normals = read_channel<3>(mesh, vertex_channel::normal);
-			shape.m_uvs = read_channel<2>(mesh, vertex_channel::uv0);
 			for (size_t i = 0; i < mesh.m_sub_meshes.size() && i < renderer.m_materials.size(); ++i) {
+				if (i < 32 && (hidden & (1u << i)))
+					continue;
 				const auto source = prefab.bundle_of(renderer.m_materials[i]);
 				const auto diffuse = source ? read_material(game, *source).m_diffuse : std::nullopt;
 				if (diffuse)
 					shape.m_pieces.push_back({ sub_mesh_indices(mesh, mesh.m_sub_meshes[i]), *diffuse });
 			}
+			if (shape.m_pieces.empty())
+				return std::nullopt;
+			shape.m_positions = read_channel<3>(mesh, vertex_channel::position);
+			shape.m_normals = read_channel<3>(mesh, vertex_channel::normal);
+			shape.m_uvs = read_channel<2>(mesh, vertex_channel::uv0);
 			turn(shape);
 			return shape;
 		} catch (const c_data_error&) {

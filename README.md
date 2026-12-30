@@ -17,7 +17,7 @@ Each is a single file and needs nothing installed. Unsigned: Windows SmartScreen
 ## Genshin Impact
 
 1. Put `rt_meshtool.exe` into your scripts folder (the one with `rt_genshin` in it) and run it; it finds the folder and Genshin by itself.
-2. Drop a mod folder or `.zip` on the window, pick the options (each shows a picture), press Convert.
+2. Drop a mod folder or `.zip` on the window, then pick the options. For a single model, leave **Export wardrobe presets** unchecked if shown and press **Convert**.
 3. Models land in `rt_genshin\models`; the script's Models tab lists them.
 
 **Wardrobe (Anastasya Layers v1.3 layout only):** Preview or convert one offline snapshot at a time. Manually select **Everyday** or **Honor** (Custom, Frostveil, Sapphire or Aurora), or **Swim** (Frostveil or Sapphire). Then adjust the layers available for that outfit, such as skirt, gloves, stockings, shoes, accessories and ears.
@@ -39,6 +39,38 @@ Supported Genshin build: **Genshin Impact 7.3 global (build 6B0FEFC5_15C6CBCD)**
 Look under **Updates** for progress or errors. The app checks a newer official GitHub release against `SHA256SUMS.txt` and installs it automatically once idle. If checking, downloading or verification fails, keep using the current version. If the new app fails to start, Mesh Tool tries to restore the old one. If it reports that restoration failed, restore `rt_meshtool.exe.old` as `rt_meshtool.exe` before restarting.
 
 If an older version missed the update because it could not follow a GitHub download redirect, download `rt_meshtool.exe` manually from the [releases page](https://github.com/get2work/rt_meshtool/releases).
+
+### Editing an existing look (unreleased)
+
+Mesh Tool edits mod choices, not compiled geometry. You need the original mod to preview changes or export. Mesh Tool does not save its path.
+
+In **Converted models**, each verified published wardrobe appears as one group listing each preset model once. You can view groups without the source mod, but changing a look requires a compatible source.
+
+**Standalone Genshin model:** Choose **Edit** beside the model. If the matching source isn't already open, select the original `.zip` or folder. Mesh Tool restores applicable saved variants by exact name. Hidden choices that older conversions didn't record use their defaults. Choose **Apply** and confirm replacement, or enter a new name before applying to keep both models.
+
+**Wardrobe preset:** Choose **Edit** for the group to open the preset manager. Open the original mod if prompted. If there's no saved draft, Mesh Tool restores the set from the matching published catalog and model manifests. Choose **Edit** on a preset to load its selections. Apply your changes to keep its ID and context assignments, or cancel to leave the preset unchanged. To publish, choose **Review & export**, then **Publish wardrobe**.
+
+### Optional Wardrobe export (unreleased)
+
+The [source-only](#build-from-source) Wardrobe editor is in progress. For Anastasya Layers v1.3, the model preview stays above the layer tabs. Select a tab to see its choices in a horizontal row of thumbnails. Enable **Export wardrobe presets** to prepare several looks for one character and outfit instead of converting a single snapshot.
+
+1. Choose an outfit and layers, name the preset and check its thumbnail, rendered from the chosen look.
+2. Assign the preset to one or more contexts and choose a default for each. The source look does not determine where you can use it. For example, assign the same preset to **Normal** and **Combat**. It keeps its ID when renamed or reassigned, and Mesh Tool converts the shared model only once.
+3. Select the presets to export. Deselecting a preset leaves its assignments in the draft. Remove an assignment to take the preset out of just that context.
+4. Optional: choose **Save draft** to keep your changes locally without publishing. Opening a legacy draft does not rewrite it; saving it explicitly migrates it.
+5. **Review & export** automatically stages and verifies the selected presets. Check omitted presets and the proposed library size, including the host block (**1 GiB** maximum). Expand **Warnings** for details (collapsed by default). To change the selection, choose **Back to editing**. This discards only the temporary export, not your edits or published models.
+6. **Publish wardrobe** completes conversion and updates the library. No separate **Convert** step is needed. Mesh Tool asks for extra confirmation only when removing previously published models no longer needed by this wardrobe. Other wardrobes and ordinary models are left alone.
+
+Changes take effect only on character reload. The restart rules above still apply. Contexts do not guarantee automatic in-game transitions.
+
+| Editor context | Catalog ID |
+| --- | --- |
+| Normal | `everyday` |
+| Combat | `combat` |
+| Swimming | `swimming` (`return_delay_ms: 5000`) |
+| Transformation | `honor` (shown with **Blessing of Honor** only when supported) |
+
+Model manifests remain format 3. `_live/library.json` and the optional UTF-8 catalog `_live/wardrobes.json` remain format 1. The catalog applies only when `library_sha256` matches the published library block's SHA-256. It contains no local drafts. Limits: **256 KiB** per catalog, **64 wardrobes** and **64 custom presets per wardrobe**. `@original` denotes the original appearance and does not count as a custom preset.
 
 ## Silver Palace (v0.1.3, offline only)
 

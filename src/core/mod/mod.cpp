@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
+#include <cmath>
 #include <map>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #include "core/image/texture.h"
@@ -154,7 +157,7 @@ namespace rt_meshtool {
 
 			if (std::ranges::any_of(text.m_inis, [](const auto& ini) { return ini.m_wardrobe.has_value(); }))
 				text.m_warnings.push_back({ problem_kind::not_supported, {}, 0,
-					"the outfit cannot switch automatically offline. Separate game attachments that could not be matched, such as fur, capes and ribbons, stay original", false });
+					"the outfit cannot switch automatically offline", false });
 
 			std::map<uint32_t, size_t> seen;
 			std::set<size_t> rivals;
@@ -232,6 +235,172 @@ namespace rt_meshtool {
 			return fits;
 		}
 
+		std::optional<uint32_t> override_hash(std::string_view value) {
+			if (value.empty() || value.size() > 8)
+				return std::nullopt;
+			uint32_t hash = 0;
+			const auto result = std::from_chars(value.data(), value.data() + value.size(), hash, 16);
+			if (result.ec != std::errc{} || result.ptr != value.data() + value.size())
+				return std::nullopt;
+			return hash;
+		}
+
+		void count_overrides(const std::vector<s_ini_item>& body, std::map<uint32_t, size_t>& uses) {
+			for (const auto& item : body) {
+				if (item.m_key == "hash") {
+					if (const auto hash = override_hash(item.m_value))
+						if (const auto at = uses.find(*hash); at != uses.end())
+							++at->second;
+				}
+				for (const auto& branch : item.m_branches)
+					count_overrides(branch.m_body, uses);
+			}
+		}
+
+		struct s_attachment_range {
+			std::optional<uint32_t> m_hash, m_first;
+			bool m_has_skip = false, m_hidden = false;
+			size_t m_steps = 0;
+
+			// inspect the height helper, never follow its external call
+			bool offset_only(const s_ini& ini, const std::vector<s_ini_item>& body) {
+				for (const auto& item : body) {
+					if (++m_steps > 512)
+						return false;
+					if (!item.m_branches.empty()) {
+						for (const auto& branch : item.m_branches)
+							if (!offset_only(ini, branch.m_body))
+								return false;
+					} else if (item.m_key == "run") {
+						if (lower_case(item.m_value) != "commandlist\\global\\offset\\offset" || is_own_list(ini, item))
+							return false;
+					} else if (item.m_key != "z169" && item.m_key != "$\\global\\offset\\offset") {
+						return false;
+					}
+				}
+				return true;
+			}
+
+			// inactive branches must also be skip-only: the mapping is shared by all outfits
+			bool read(const s_ini& ini, const std::vector<s_ini_item>& body, ini_variables& variables, bool top, bool on) {
+				for (const auto& item : body) {
+					if (++m_steps > 512)
+						return false;
+					const auto& value = item.m_value;
+					if (!item.m_branches.empty()) {
+						bool remaining = on;
+						for (const auto& branch : item.m_branches) {
+							std::string error;
+							const auto holds = branch.m_condition ? evaluate(*branch.m_condition, variables, error) : std::optional(1.);
+							if (!holds || !std::isfinite(*holds) || !read(ini, branch.m_body, variables, false, remaining && *holds != 0.))
+								return false;
+							remaining = remaining && *holds == 0.;
+						}
+					} else if (top && item.m_key == "hash" && !m_hash) {
+						m_hash = override_hash(value);
+						if (value.size() != 8 || !m_hash)
+							return false;
+					} else if (top && item.m_key == "match_first_index" && !m_first) {
+						m_first = whole_number_in(value);
+						if (!m_first || *m_first % 3)
+							return false;
+					} else if (item.m_key == "handling" && lower_case(value) == "skip") {
+						m_has_skip = true;
+						m_hidden |= on;
+					} else if (top && (item.m_key == "$seen" || item.m_key == "$height_active") && number_in(value) == 1.) {
+						variables[item.m_key] = 1.;
+					} else if (is_own_list(ini, item)) {
+						if (!offset_only(ini, ini.find(lower_case(value))->m_body))
+							return false;
+					} else if (item.m_key != "post z169" || number_in(value) != 0.) {
+						return false;
+					}
+				}
+				return true;
+			}
+		};
+
+		bool read_attachment(const s_mod_ini& each, const std::string& prefix, s_attachment& attachment) {
+			const std::string_view letters = attachment.m_name == "InnerDress" ? "ab" : "a";
+			for (const char letter : letters) {
+				const auto* const part = each.m_ini.find(prefix + letter);
+				if (!part)
+					return false;
+				auto variables = each.m_variables;
+				s_attachment_range range;
+				if (!range.read(each.m_ini, part->m_body, variables, true, true) || !range.m_has_skip || !range.m_hash || !range.m_first)
+					return false;
+				if (letter == 'a') {
+					if (*range.m_first != 0)
+						return false;
+					attachment.m_hash = *range.m_hash;
+				} else if (*range.m_first == 0 || *range.m_hash != attachment.m_hash) {
+					return false;
+				}
+				attachment.m_first_indices.push_back(*range.m_first);
+				if (range.m_hidden)
+					attachment.m_hidden.push_back(*range.m_first);
+			}
+			return true;
+		}
+
+		void read_attachments(const s_mod_text& text, s_mod& mod) {
+			std::map<std::string, std::optional<s_attachment>> groups;
+			std::map<uint32_t, size_t> uses;
+			for (const auto& each : text.m_inis) {
+				if (!each.m_wardrobe)
+					continue;
+				std::set<std::string> families;
+				for (const auto& mesh : each.m_meshes) {
+					const auto name = lower_case(mesh.m_name);
+					if (name.ends_with("layerbody") || name.ends_with("layerdress"))
+						families.insert("textureoverride" + name.substr(0, name.rfind("layer") + 5));
+				}
+				for (const auto& family : families) {
+					for (const std::string_view name : { "Fur", "Cape", "Ribbon", "InnerDress" }) {
+						const auto prefix = family + lower_case(name);
+						const auto& sections = each.m_ini.m_by_name;
+						bool found = false, extra = false;
+						for (auto it = sections.lower_bound(prefix); it != sections.end() && it->first.starts_with(prefix); ++it) {
+							const auto suffix = std::string_view(it->first).substr(prefix.size());
+							if (suffix.size() == 1 && suffix.front() >= 'a' && suffix.front() <= 'z') {
+								found = true;
+								extra |= suffix != "a" && !(name == "InnerDress" && suffix == "b");
+							} else if (suffix == "position" || suffix == "ib") {
+								extra = true;
+							}
+						}
+						if (!found)
+							continue;
+						const auto [at, fresh] = groups.try_emplace(std::string(name));
+						if (!fresh || extra) {
+							at->second.reset();
+							continue;
+						}
+						s_attachment group;
+						group.m_name = name;
+						if (read_attachment(each, prefix, group)) {
+							uses.try_emplace(group.m_hash, 0);
+							at->second = std::move(group);
+						}
+					}
+				}
+			}
+			if (groups.empty())
+				return;
+			// each validated range owns one hash; any further reference competes, even in another ini
+			for (const auto& each : text.m_inis)
+				for (const auto& [section, index] : each.m_ini.m_by_name)
+					if (section.starts_with("textureoverride"))
+						count_overrides(each.m_ini.m_sections[index].m_body, uses);
+			for (auto& [name, group] : groups) {
+				if (!group || uses.at(group->m_hash) != group->m_first_indices.size())
+					mod.m_warnings.push_back({ problem_kind::not_supported, name, 0, "the wardrobe's " + name + " attachment has unsupported or ambiguous overrides, it stays original", false });
+				else
+					mod.m_attachments.push_back(std::move(*group));
+			}
+		}
+
 		bool read_meshes(const fs::path& folder, const s_mod_text& text, std::stop_token cancel, s_mod& mod, s_problem& problem, mod_files::file_cache* cache) {
 			for (const auto& each : text.m_inis) {
 				c_mesh_reader reader(folder, each.m_file, each.m_ini, each.m_variables, problem, cache);
@@ -240,6 +409,8 @@ namespace rt_meshtool {
 				if (mod.m_face_diffuse.empty() && !c_mesh_reader(folder, each.m_file, each.m_ini, each.m_variables, problem, cache).read_face(mod.m_face_diffuse, mod.m_warnings))
 					return false;
 			}
+			if (std::ranges::any_of(text.m_inis, [](const auto& each) { return each.m_wardrobe.has_value(); }))
+				read_attachments(text, mod);
 			return true;
 		}
 

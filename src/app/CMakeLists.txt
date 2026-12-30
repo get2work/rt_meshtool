@@ -4,6 +4,7 @@ add_library(rt_meshtool_window STATIC
     card_pictures.h
     choices.cpp
     dialogs.cpp
+    layers.h
     page.cpp
     page.h
     preview_pictures.cpp
