@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <regex>
 
+#include "core/build/guard.h"
 #include "core/version.h"
 
 namespace rt_meshtool {
@@ -35,8 +36,9 @@ namespace rt_meshtool {
 				? warning("SilverPalaceClient-Win64-Shipping.exe is not in this folder.")
 				: warning("GenshinImpact.exe is not in this folder.");
 		case game_state::unreadable:
-			return warning((sp ? std::string("Silver Palace") : std::string("Genshin")) +
-				"'s files could not be read. Let the launcher finish its update, then try again.");
+			return sp
+				? warning("Silver Palace's files could not be read. Let the launcher finish its update, then try again.")
+				: warning("Genshin's version could not be read from config.ini.");
 		case game_state::unknown_version: {
 			const auto known = version.substr(0, version.find('.', version.find('.') + 1)); // people say 7.3, not 7.3.0
 			const auto title = sp ? "Silver Palace " : "Genshin ";
@@ -76,6 +78,15 @@ namespace rt_meshtool {
 		return text;
 	}
 
+	static s_message access_message(s_problem problem, const char* fallback) {
+		if (problem.m_text == "File access failed.")
+			problem.m_text.clear();
+		if (problem.m_text.empty() && problem.m_detail.empty() && problem.m_subject.empty() && !problem.m_line)
+			return error(fallback);
+		explain(problem);
+		return error(std::move(problem.m_text));
+	}
+
 	s_message mod_message(const s_problem& problem) {
 		switch (problem.m_kind) {
 		case problem_kind::no_mod: return warning("No mod was found here. Choose the folder that contains the .ini file.");
@@ -84,7 +95,7 @@ namespace rt_meshtool {
 			return error(problem.m_detail.empty() ? "This mod cannot be converted." : sentence("This mod cannot be converted: " + problem.m_detail));
 		case problem_kind::file_missing: return error("The mod is incomplete: " + subject_or(problem, "a file") + " is missing.");
 		case problem_kind::file_damaged: return error("The mod is damaged: " + subject_or(problem, "a file") + " could not be read.");
-		case problem_kind::no_access: return error("Windows does not allow reading this mod.");
+		case problem_kind::no_access: return access_message(problem, "Windows does not allow reading this mod.");
 		case problem_kind::game_unknown:
 		case problem_kind::game_unreadable: return convert_message(problem, {});
 		default: return error("The mod could not be read.");
@@ -103,6 +114,8 @@ namespace rt_meshtool {
 	}
 
 	std::string place_text(const s_problem& problem) {
+		if (problem.m_kind == problem_kind::game_unreadable || problem.m_kind == problem_kind::no_access)
+			return {}; // already in the message
 		return problem.m_subject.empty() || !problem.m_line ? std::string() : problem.m_subject + ", line " + std::to_string(problem.m_line);
 	}
 
@@ -111,8 +124,12 @@ namespace rt_meshtool {
 		case problem_kind::disk_full:
 			return error("Not enough space on " + std::string(drive) + (problem.m_subject.empty() ? "" : " " + problem.m_subject + " are needed."));
 		case problem_kind::game_unknown: return warning("This app does not know this version of Genshin yet. Get the newest version of the app.");
-		case problem_kind::game_unreadable: return game_message(game_state::unreadable, {});
-		case problem_kind::no_access: return error("Windows does not allow writing into the scripts folder.");
+		case problem_kind::no_access: return access_message(problem, "Windows does not allow writing into the scripts folder.");
+		case problem_kind::game_unreadable: {
+			auto shown = problem;
+			explain(shown);
+			return warning(std::move(shown.m_text));
+		}
 		case problem_kind::internal: return error("The model could not be converted.");
 		default: return mod_message(problem);
 		}
@@ -152,11 +169,6 @@ namespace rt_meshtool {
 		return { message_level::good, "Updated to " + std::string(tag) + "." };
 	}
 
-	std::string without_paths(std::string_view text) {
-		static const std::regex path(R"re((\b[A-Za-z]:[\\/]|\\\\|//|/home/|/[Uu]sers/)[^"'<>|\r\n]*)re");
-		return std::regex_replace(std::string(text), path, "(path)");
-	}
-
 	std::string_view kind_name(problem_kind kind) {
 		switch (kind) {
 		case problem_kind::no_mod: return "no mod";
@@ -180,7 +192,7 @@ namespace rt_meshtool {
 		for (const auto& problem : problems) {
 			text += "\n" + std::string(problem.m_blocks ? "error: " : "warning: ") + std::string(kind_name(problem.m_kind));
 			if (!problem.m_subject.empty())
-				text += ", " + problem.m_subject;
+				text += ", " + without_paths(problem.m_subject);
 			if (problem.m_line)
 				text += ", line " + std::to_string(problem.m_line);
 			if (!problem.m_detail.empty())

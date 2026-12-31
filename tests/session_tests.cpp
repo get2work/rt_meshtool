@@ -2142,6 +2142,40 @@ TEST(session_edit_draft_conflict) {
 		CHECK(reopened.form().m_wardrobe == newer);
 }
 
+TEST(session_game_problems) {
+	s_problem empty{ problem_kind::no_access };
+	CHECK(mod_message(empty).m_text == "Windows does not allow reading this mod.");
+	CHECK(convert_message(empty, {}).m_text == "Windows does not allow writing into the scripts folder.");
+	empty.m_text = "File access failed.";
+	CHECK(mod_message(empty).m_text == "Windows does not allow reading this mod.");
+	CHECK(convert_message(empty, {}).m_text == "Windows does not allow writing into the scripts folder.");
+	empty.m_detail = "cannot open 'C:" "\\Us" "ers\\O'Brien\\file.dat', Windows error 5";
+	CHECK(mod_message(empty).m_text == "File access failed: cannot open '(path)', Windows error 5.");
+	CHECK(convert_message(empty, {}).m_text == mod_message(empty).m_text);
+	CHECK(details_text({ empty }, {}).ends_with("cannot open '(path)', Windows error 5"));
+
+	const s_problem missing{ problem_kind::game_unreadable };
+	CHECK(mod_message(missing).m_text == "Genshin's files could not be read.");
+	CHECK(convert_message(missing, "D:").m_text == mod_message(missing).m_text);
+	CHECK(game_message(game_state::unreadable, {}).m_text.find("config.ini") != std::string::npos);
+	const s_problem changed{ problem_kind::game_unreadable, {}, 0, "the game was updated meanwhile" };
+	CHECK(convert_message(changed, {}).m_text == "Genshin was updated while this app was open. Choose the mod again.");
+
+	const s_problem mesh{ problem_kind::game_unreadable, "Outfit", 0, "the game renderer Body has 2 material slots for 3 mesh parts" };
+	const auto message = mod_message(mesh);
+	CHECK(message.m_level == message_level::warning && message.m_text == "Genshin (Outfit): " + mesh.m_detail + ".");
+	CHECK(convert_message(mesh, "D:").m_text == message.m_text);
+	const std::string path = "C:" "\\Us" "ers\\somebody\\files\\probe.blk";
+	const s_problem denied{ problem_kind::no_access, path, 14, "access denied to \"" + path + "\", error 5" };
+	const auto failure = convert_message(denied, "D:");
+	CHECK(failure.m_level == message_level::error && failure.m_text == "File access failed (probe.blk, line 14): access denied to \"(path)\", error 5.");
+	CHECK(mod_message(denied).m_text == failure.m_text && place_text(denied).empty());
+	const auto details = details_text({ denied }, {});
+	CHECK(details.find("somebody") == std::string::npos && details.find("line 14") != std::string::npos && details.find("error 5") != std::string::npos);
+	const s_problem written{ problem_kind::no_access, {}, 0, "cannot open a saved preview file", true, "The saved preview could not be opened." };
+	CHECK(convert_message(written, {}).m_text == written.m_text);
+}
+
 static void test_texts() {
 	CHECK(convert_message({ problem_kind::disk_full, "70 MB" }, "D:").m_text == "Not enough space on D: 70 MB are needed.");
 	CHECK(game_message(game_state::unknown_version, "7.4.0").m_text == "This app does not know Genshin 7.4 yet. Get the newest version of the app.");

@@ -98,7 +98,7 @@ static void act(s_app& app, const s_action& wanted) {
 	case action::keep: session.answer_replace(false); break;
 	case action::cancel: session.cancel(); break;
 	case action::save_again: session.save_again(); break;
-	case action::copy_details: copy_text(owner, session.status().m_details); break;
+	case action::copy_details: copy_text(owner, app.m_page.copy_details()); break;
 	case action::remove: session.remove(wanted.m_index); break;
 	case action::remove_again: session.remove_again(); break;
 	case action::toggle_update: session.toggle_update(); break;

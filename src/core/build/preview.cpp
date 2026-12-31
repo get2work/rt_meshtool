@@ -354,12 +354,14 @@ namespace rt_meshtool {
 							mod->m_warnings.push_back({ problem_kind::not_supported, mesh->m_name, 0, mesh->m_name + " stays the game's, the mod has new vertices for it but no triangles, and those of the game do not fit", false });
 							continue;
 						}
-						require_data(replaced.m_materials.size() == replaced.m_first_indices.size(), "a mesh has not one material for each part");
+						if (auto note = material_slots_note(mesh->m_name, replaced.m_renderer->m_name, replaced.m_materials.size(), replaced.m_first_indices.size()))
+							mod->m_warnings.push_back(std::move(*note));
 						std::vector<uint32_t> slots;
 						auto& drawn = drawn_meshes[index];
 						drawn = drawn_parts(*mesh, replaced.m_first_indices, slots, problem);
 						if (!drawn)
 							throw s_refused{ problem };
+						clamp_material_slots(slots, replaced.m_materials.size());
 						meshes[index] = &*drawn;
 						require_data(slots.size() == drawn->m_sub_meshes.size(), "a drawn part has no material slot");
 						expanded[index].reserve(slots.size());

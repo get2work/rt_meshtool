@@ -27,6 +27,7 @@ struct s_gate {
 	std::mutex m_lock;
 	std::condition_variable_any m_changed;
 	std::vector<s_call> m_calls;
+	std::vector<s_problem> m_problems;
 	size_t m_wakes = 0;
 	std::atomic_uint32_t m_opens = 0, m_instances = 0;
 	bool m_static = false, m_small_only = false;
@@ -92,6 +93,10 @@ public:
 		current->m_calls[n - 1].m_finished = true;
 		// Even cancelled calls return a picture to test the publication barrier.
 		s_preview result;
+		if (!current->m_problems.empty()) {
+			result.m_problems = current->m_problems;
+			return result;
+		}
 		if (current->m_small_only && size > 320)
 			return result;
 		result.m_width = result.m_height = size;
@@ -330,6 +335,39 @@ static void switch_and_shutdown(open_preview_function* open) {
 	check(gate.m_wakes == 2 && renderer.m_loads == 2 && renderer.m_live.empty() && !renderer.m_error);
 }
 
+static void failure_details() {
+	s_case scene;
+	auto& gate = scene.m_gate;
+	gate.m_problems = {
+		{ problem_kind::internal, {}, 0, "optional texture", false, "Texture missing." },
+		{ problem_kind::internal, "mesh.ini", 7, "missing vertices", true, {} }
+	};
+	auto& pictures = scene.m_pictures;
+	const auto frame = [&](uint32_t serial, int option) {
+		pictures.begin_frame("a", "x", serial, {});
+		const auto shown = pictures.get({ option }, 180.f, 0.f, 0.f);
+		pictures.end_frame();
+		return shown;
+	};
+	check(!frame(1, 0).m_failed);
+	gate.started(1);
+	gate.release(1);
+	gate.completed(1);
+	const auto shown = frame(1, 0);
+	check(shown.m_failed && !shown.m_image && shown.m_text == "missing vertices");
+	const auto* problems = pictures.failure();
+	check(problems && problems->size() == 2);
+	check(!problems->front().m_blocks && problems->front().m_detail == "optional texture");
+	const auto& blocker = problems->back();
+	check(blocker.m_blocks && blocker.m_subject == "mesh.ini" && blocker.m_line == 7 && blocker.m_detail == shown.m_text);
+	check(!frame(1, 1).m_failed && !pictures.failure());
+	gate.started(2);
+	gate.release(2);
+	gate.completed(2);
+	check(frame(1, 1).m_failed && pictures.failure());
+	check(!frame(2, 1).m_failed && !pictures.failure());
+}
+
 static void first_upload_retry() {
 	s_case scene;
 	auto& gate = scene.m_gate;
@@ -515,6 +553,7 @@ int main() {
 	run("linked_source", linked_source);
 	run("refinement", refinement);
 	run("publication", publication);
+	run("failure_details", failure_details);
 	run("first_upload_retry", first_upload_retry);
 	run("same_angle_retry", same_angle_retry);
 	run("upload_backoff", upload_backoff);

@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include "app/layers.h"
+#include "session/texts.h"
 #include "system/library.h"
 #include "system/wardrobe_catalog.h"
 #include "system/wardrobe_plans.h"
@@ -907,10 +908,13 @@ void c_page::draw_preview(s_preview_turn& turn, c_preview_pictures* source, cons
 		overhead = 56.f + metrics.m_group_header + lines * (metrics.m_row + metrics.m_row_gap) + m_widgets->option_card_height(layer_card);
 	}
 	const float normal = std::clamp(target.m_y - overhead, 260.f, (std::max)(m_group_room, 260.f));
-	const auto item = ui.item("canvas", ui_role::none, { 0.f, full ? (std::max)(room, 140.f) : normal });
-	if (!item.m_visible)
+	// Keep the requested resolution when the failure takes the picture's place.
+	const float height = full ? (std::max)(room, 140.f) : normal;
+	const bool report = live && !saved && source->failure();
+	const auto item = ui.item("canvas", ui_role::none, { 0.f, report ? metrics.m_row : height });
+	if (!item.m_visible && !report)
 		return;
-	const float side = static_cast<float>((std::min)(item.m_bounds.width(), item.m_bounds.height()));
+	const float side = (std::min)(static_cast<float>(item.m_bounds.width()), height);
 	if (!(side > 0.f))
 		return;
 	const auto& mouse = renderer.input().state();
@@ -922,6 +926,9 @@ void c_page::draw_preview(s_preview_turn& turn, c_preview_pictures* source, cons
 	}
 	if ((live || card) && interactive()) {
 		const float scale = renderer.dpi_scale();
+		// A failed older angle needs a stationary target until the exact draw arrives.
+		if (turn.m_waiting_after_failure && !dragging)
+			turn.pause();
 		m_turn_after = turn.advance(std::chrono::steady_clock::now(), dragging, static_cast<float>(mouse.mouse_delta.x) / scale,
 			static_cast<float>(mouse.mouse_delta.y) / scale, m_covered, side);
 	}
@@ -929,11 +936,13 @@ void c_page::draw_preview(s_preview_turn& turn, c_preview_pictures* source, cons
 	c_preview_pictures::s_shown shown;
 	if (live) {
 		shown = source->get(options, turn.resolution(side, renderer.dpi_scale()), turn.m_yaw, turn.m_pitch, active);
+		if (!saved && (shown.m_image || shown.m_failed))
+			turn.m_waiting_after_failure = shown.m_failed && shown.m_retry_after < 0.f;
 		if (active && shown.m_retry_after >= 0.f) {
 			if (!dragging)
 				turn.pause();
 			m_turn_after = shown.m_retry_after;
-		} else if (active && shown.m_failed && !dragging) {
+		} else if (active && (shown.m_failed || turn.m_waiting_after_failure) && !dragging) {
 			m_turn_after.reset();
 			if (saved) {
 				m_card_only = true;
@@ -946,6 +955,28 @@ void c_page::draw_preview(s_preview_turn& turn, c_preview_pictures* source, cons
 	} else {
 		shown.m_text = "No preview available.";
 	}
+	if (shown.m_failed && shown.m_text.find_first_of("/\\") != std::string::npos)
+		shown.m_text = without_paths(shown.m_text);
+	const auto* problems = live && !saved ? source->failure() : nullptr;
+	if (report) {
+		const float remaining = height - metrics.m_row - metrics.m_row_gap;
+		if (!problems) {
+			ui.space(remaining);
+			m_turn_after = 0.f;
+			return;
+		}
+		ui.draw_text(item.m_bounds, "Preview unavailable", { .m_color = ui_color::status_error, .m_semibold = true });
+		const auto row = ui.row("preview failure", { s_ui_track::flex(), s_ui_track::content(112.f) });
+		if (const auto area = ui.scroll_area("reason", remaining))
+			m_widgets->label(shown.m_text, { .m_wrap = true });
+		if (button("copy preview", "Copy details", action::none)) {
+			m_copy_details = shown.m_text + "\n" + details_text(*problems, {});
+			answer(action::copy_details);
+		}
+		return;
+	}
+	if (problems)
+		m_turn_after = 0.f; // the next layout can put the controls in the canvas
 	m_widgets->picture_plate(item.m_bounds, shown.m_image, live && !shown.m_failed, shown.m_text, zoom, turn.m_offset, dragging);
 	if (silver_palace() && live && shown.m_image && !shown.m_text.empty()) {
 		s_ui_label_desc text;

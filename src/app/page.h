@@ -26,6 +26,7 @@ struct s_preview_turn {
 	using clock = std::chrono::steady_clock;
 	float m_yaw = 0.f, m_pitch = 0.f;
 	bool m_dragging = false, m_playing = true, m_pan = false;
+	bool m_waiting_after_failure = false;
 	int m_zoom = 100;
 	fgui::s_pointf m_offset{}; // fractions of the fitted picture
 
@@ -116,6 +117,7 @@ public:
 	void set_no_drop(bool no_drop) { m_no_drop = no_drop; } // the program runs as administrator
 	void set_previews(c_preview_pictures* previews, c_preview_pictures* saved = nullptr);
 	bool enlarged() const { return m_view != viewer::none; }
+	std::string_view copy_details() const { return m_copy_details; } // only for this frame's copy action
 	void show_card(const rt_meshtool::s_model& model);
 
 	float redraw_after() const { return m_turn_after.value_or(-1.f); } // seconds until the large preview turns on its own, negative: never
@@ -174,6 +176,7 @@ private:
 	const rt_meshtool::s_game* m_game = nullptr;
 	rt_meshtool::s_form* m_form = nullptr;
 	rt_meshtool::s_action m_answer;
+	std::string m_copy_details;
 
 	dialog m_wanted = dialog::none, m_open = dialog::none;
 	std::filesystem::path m_pending_model;

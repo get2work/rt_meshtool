@@ -84,11 +84,20 @@ c_preview_pictures::s_shown c_preview_pictures::upload(const s_preview& preview)
 	if (has_pixels(preview))
 		shown.m_image = m_renderer.load_image(preview.m_rgba.data(), preview.m_width, preview.m_height);
 	shown.m_failed = !shown.m_image;
-	if (shown.m_failed)
-		shown.m_text = preview.m_problems.empty() || preview.m_problems[0].m_text.empty() ? "There is no picture of this." : preview.m_problems[0].m_text;
-	else
+	if (shown.m_failed) {
+		const auto problem = std::ranges::find(preview.m_problems, true, &s_problem::m_blocks);
+		if (problem != preview.m_problems.end())
+			shown.m_text = problem->m_text.empty() ? problem->m_detail : problem->m_text;
+		if (shown.m_text.empty())
+			shown.m_text = "There is no picture of this.";
+	} else {
 		shown.m_text = preview.m_partial_warning;
+	}
 	return shown;
+}
+
+const std::vector<s_problem>* c_preview_pictures::failure() const {
+	return m_large.m_failed && m_retry && !has_pixels(m_retry->m_preview) ? &m_retry->m_preview.m_problems : nullptr;
 }
 
 void c_preview_pictures::take_done() {
@@ -181,23 +190,21 @@ c_preview_pictures::s_shown c_preview_pictures::get(const std::vector<int>& opti
 	if (!unchanged) {
 		auto shown = upload(preview);
 		if (!shown.m_image) {
-			// A refused upload of an older angle is not a broken source. The latest is already requested.
-			if (has_pixels(preview) && completed->m_job != *m_turn)
-				return m_large;
-			if (!has_pixels(preview) && completed->m_job == *m_turn && m_large.m_image)
+			// An older angle can explain a missing picture, but must not become a cached failure for another view.
+			if (completed->m_job != *m_turn)
+				return m_large.m_image || has_pixels(preview) ? m_large : shown;
+			if (!has_pixels(preview) && m_large.m_image)
 				forget_large();
 			if (!m_large.m_image)
 				m_large = std::move(shown);
-			if (completed->m_job == *m_turn) {
-				// Queued unloads may free a slot next frame. Then back off without redrawing.
-				if (has_pixels(preview)) {
-					const auto delay = std::chrono::milliseconds(m_retry ? 250 : 0);
-					m_retry_at = now + delay;
-					m_large.m_retry_after = std::chrono::duration<float>(delay).count();
-				}
-				if (!m_retry)
-					m_retry = std::move(ready);
+			// Queued unloads may free a slot next frame. Then back off without redrawing.
+			if (has_pixels(preview)) {
+				const auto delay = std::chrono::milliseconds(m_retry ? 250 : 0);
+				m_retry_at = now + delay;
+				m_large.m_retry_after = std::chrono::duration<float>(delay).count();
 			}
+			if (!m_retry)
+				m_retry = std::move(ready);
 			return m_large;
 		}
 		if (m_large.m_image)
@@ -337,7 +344,7 @@ void c_preview_pictures::work(s_worker& worker, std::stop_token stop) {
 				result = source->draw(job.m_options, 320, job.m_yaw, job.m_pitch, cancel);
 		} catch (const std::exception&) {
 			result = {};
-			result.m_problems.push_back({ problem_kind::internal, {}, 0, "the preview stopped with an exception", true, "There is no picture of this." });
+			result.m_problems.push_back({ problem_kind::internal, {}, 0, "the preview stopped with an exception", true, "The preview stopped with an exception." });
 		}
 
 		{

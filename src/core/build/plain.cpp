@@ -4,9 +4,17 @@
 #include <array>
 #include <algorithm>
 #include <functional>
+#include <regex>
 #include <string_view>
 
 namespace rt_meshtool {
+	std::string without_paths(std::string_view text) {
+		// Match a closing single quote only for quoted paths. Apostrophes can belong to a name.
+		static const std::regex path(R"re(('?)(?:\b[A-Za-z]:[\\/]|\\\\|//|/home/|/[Uu]sers/))re"
+			R"re((?:[^"<>|\r\n]*\1(?=, (?:Windows )?error [0-9]+[.!?]?(?:[\r\n]|$))|[^"<>|\r\n]*\1(?![\w\\/])))re");
+		return std::regex_replace(std::string(text), path, "$1(path)$1");
+	}
+
 	namespace {
 		std::string sentence(std::string text) {
 			if (!text.empty() && text[0] >= 'a' && text[0] <= 'z')
@@ -14,6 +22,25 @@ namespace rt_meshtool {
 			if (!text.empty() && text.back() != '.' && text.back() != '!' && text.back() != '?')
 				text += '.';
 			return text;
+		}
+
+		std::string file_problem(const s_problem& problem) {
+			const auto detail = without_paths(problem.m_detail);
+			auto subject = problem.m_subject.substr(problem.m_subject.find_last_of("/\\") + 1);
+			if (subject.find('.') == subject.npos && without_paths(problem.m_subject) != problem.m_subject)
+				subject.clear();
+			if (detail.starts_with(subject + " ") || detail.starts_with(subject + ":") || detail == subject)
+				subject.clear();
+			if (problem.m_line)
+				subject += (subject.empty() ? "line " : ", line ") + std::to_string(problem.m_line);
+			std::string text = problem.m_kind == problem_kind::game_unreadable
+				? (detail.empty() ? "Genshin's files could not be read" : "Genshin")
+				: "File access failed";
+			if (!subject.empty())
+				text += " (" + subject + ")";
+			if (!detail.empty())
+				text += ": " + detail;
+			return sentence(text);
 		}
 
 		bool is_file(std::string_view subject) {
@@ -63,20 +90,26 @@ namespace rt_meshtool {
 				{ "both sides must be a power of two", [](const s_problem& problem) { return problem.m_subject + " has a size the game cannot use."; } },
 				{ "made for another model or version of the game", [](const s_problem&) { return std::string("This mod was made for another version of the character's model. It does not fit the installed Genshin."); } },
 				{ "several mods for the same character", [](const s_problem&) { return std::string("This folder holds several mods for the same character. Choose one of them."); } },
-				{ "the game was updated meanwhile", [](const s_problem&) { return std::string("Genshin was updated while this app was open. Choose the mod again."); } },
+				{ "material slots for", [](const s_problem& problem) { return sentence(problem.m_detail); } },
 			} };
 			return all;
 		}
 	}
 
 	void explain(s_problem& problem) {
-		if (!problem.m_text.empty())
+		const bool file_failure = problem.m_kind == problem_kind::game_unreadable || problem.m_kind == problem_kind::no_access;
+		if (!problem.m_text.empty()) {
+			if (file_failure)
+				problem.m_text = without_paths(problem.m_text);
 			return;
-		for (const auto& rule : rules())
-			if (problem.m_detail.find(rule.m_part) != std::string::npos) {
-				problem.m_text = rule.m_text(problem);
-				return;
-			}
+		}
+		if (!file_failure) {
+			for (const auto& rule : rules())
+				if (problem.m_detail.find(rule.m_part) != std::string::npos) {
+					problem.m_text = rule.m_text(problem);
+					return;
+				}
+		}
 		const auto detail = sentence(problem.m_detail);
 		const auto where = place(problem);
 		switch (problem.m_kind) {
@@ -85,8 +118,11 @@ namespace rt_meshtool {
 		case problem_kind::file_missing: problem.m_text = "The mod needs " + problem.m_subject + ", but the file is not there."; break;
 		case problem_kind::file_damaged: problem.m_text = (is_file(problem.m_subject) ? problem.m_subject + " is damaged: " : std::string("A file of the mod is damaged: ")) + detail; break;
 		case problem_kind::game_unknown: problem.m_text = "This version of Genshin is not known to this app, or the folder holds no Genshin."; break;
-		case problem_kind::game_unreadable: problem.m_text = "Genshin's files could not be read. If the game is being updated, wait until it is done."; break;
-		case problem_kind::no_access: problem.m_text = "Windows does not allow this app to read or write a file it needs."; break;
+		case problem_kind::game_unreadable:
+			problem.m_text = problem.m_detail == "the game was updated meanwhile"
+				? "Genshin was updated while this app was open. Choose the mod again." : file_problem(problem);
+			break;
+		case problem_kind::no_access: problem.m_text = file_problem(problem); break;
 		case problem_kind::disk_full: problem.m_text = "There is not enough free space on the drive" + (problem.m_subject.empty() ? std::string() : ", " + problem.m_subject + " are needed") + "."; break;
 		case problem_kind::internal: problem.m_text = "Something went wrong inside this app: " + detail; break;
 		case problem_kind::not_supported: problem.m_text = problem.m_blocks ? "This mod cannot be converted" + where + ": " + detail : detail.substr(0, detail.size() - 1) + where + "."; break;

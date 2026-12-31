@@ -63,6 +63,9 @@ public:
 	s_shown get(const std::vector<int>& options, float side, float yaw, float pitch, bool request = true,
 		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
+	// The current main source failure, until the next begin or main get. Never an upload retry.
+	const std::vector<rt_meshtool::s_problem>* failure() const;
+
 	void end_frame(); // hands what was asked for to the workers
 	bool available() const { return m_wanted.m_open && !m_mod.empty(); }
 

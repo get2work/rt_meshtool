@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <algorithm>
 #include <new>
 #include <optional>
 #include <string>
@@ -14,6 +15,28 @@ namespace rt_meshtool {
 		s_problem m_problem;
 	};
 	struct s_cancelled {};
+
+	// unity draws sub-mesh i with material min(i, slots - 1): extra slots stay unused, a shortage clamps to the last
+	inline std::optional<s_problem> material_slots_note(const std::string& mesh, const std::string& renderer, size_t slots, size_t parts) {
+		if (slots == parts)
+			return std::nullopt;
+		std::string detail = "the game renderer";
+		if (renderer != mesh && !renderer.empty())
+			detail += " " + renderer;
+		detail += " has " + std::to_string(slots) + (slots == 1 ? " material slot" : " material slots")
+			+ " for " + std::to_string(parts) + (parts == 1 ? " mesh part" : " mesh parts");
+		if (!slots)
+			throw s_refused{ { problem_kind::game_unreadable, mesh, 0, detail + "; a mesh cannot be drawn without materials" } };
+		detail += slots < parts ? "; the last material is used for the remaining parts" : "; the extra slots stay unused";
+		return s_problem{ problem_kind::not_supported, mesh, 0, std::move(detail), false };
+	}
+
+	inline void clamp_material_slots(std::vector<uint32_t>& slots, size_t materials) {
+		if (!materials)
+			return;
+		for (auto& slot : slots)
+			slot = static_cast<uint32_t>((std::min)(static_cast<size_t>(slot), materials - 1));
+	}
 
 	/*
 	* @brief Nothing but std::bad_alloc and s_cancelled gets out.

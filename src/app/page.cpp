@@ -71,6 +71,7 @@ s_action c_page::draw(c_ui_context& ui, c_widgets& widgets, const s_status& stat
 		++m_warning_serial;
 	m_had_warnings = warnings;
 	m_answer = {};
+	m_copy_details.clear();
 	m_turn_after.reset();
 	m_saved_frame = false;
 	if (loaded || status.m_mod_state != mod_state::ready) {
@@ -222,8 +223,11 @@ bool c_page::button(c_ui_key key, std::string_view text, action kind, bool prima
 	s_ui_button_desc desc;
 	desc.m_primary = primary;
 	const bool pressed = m_ui->button(key, text, desc).m_activated;
-	if (pressed && kind != action::none)
+	if (pressed && kind != action::none) {
+		if (kind == action::copy_details)
+			m_copy_details = m_status->m_details;
 		answer(kind);
+	}
 	return pressed;
 }
 

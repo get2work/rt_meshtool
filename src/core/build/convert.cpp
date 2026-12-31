@@ -218,11 +218,13 @@ namespace rt_meshtool {
 				require_data(source.has_value(), "a material is not where the prefab says");
 				target.m_materials.push_back(read_material(*m_game, *source));
 			}
-			require_data(target.m_materials.size() == own.m_sub_meshes.size(), "a mesh has not one material for each part");
+			if (auto note = material_slots_note(name, target.m_renderer->m_name, target.m_materials.size(), own.m_sub_meshes.size()))
+				m_mod.m_warnings.push_back(std::move(*note));
 
 			auto drawn = drawn_parts(replacement, first_indices(own), target.m_slots, problem);
 			if (!drawn)
 				throw s_refused{ problem };
+			clamp_material_slots(target.m_slots, target.m_materials.size());
 			target.m_drawn = std::move(*drawn);
 			m_targets.push_back(std::move(target));
 		}

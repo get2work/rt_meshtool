@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <string>
 
 #include "core/unity/bytes.h"
 
@@ -20,6 +21,7 @@ namespace rt_meshtool {
 		byte_buffer read(uint64_t offset, size_t size) const; // refuses to read behind the end
 
 	private:
+		std::string m_name;
 		void* m_handle = nullptr;
 		uint64_t m_size = 0;
 	};

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6 (released 2026-12-31)
+
+- When a preview or conversion fails, Mesh Tool now shows the actual reason instead of a generic "the game is being updated" message. A failed preview offers **Copy details** to copy the full report. File paths are replaced with `(path)` in these messages.
+- Genshin Impact: a game mesh whose renderer has more or fewer material slots than mesh parts now converts and previews with a note instead of being refused. Extra slots stay unused; a shortage uses the last material for the remaining parts, as the game does. A mesh with no materials is still refused.
+
 ## 0.1.5 (released 2026-12-31)
 
 - Genshin Impact: when a mod references a missing optional normal map, Mesh Tool now warns and continues conversion. It keeps the game's normal map where available. Missing required mesh resources still stop conversion.

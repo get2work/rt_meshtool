@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test.h"
 
+#include <fstream>
+
 #include "core/build/guard.h"
+#include "core/game/input_file.h"
 
 using namespace rt_meshtool;
 
@@ -44,4 +47,95 @@ TEST(plain_texts) {
 	s_problem written{ problem_kind::internal, {}, 0, "x", true, "Kept as it is." };
 	explain(written);
 	CHECK(written.m_text == "Kept as it is.");
+}
+
+TEST(plain_access_paths) {
+	for (const std::string name : { "somebody", "O'Brien" }) {
+		const auto path = "C:" "\\Us" "ers\\" + name + "\\file.dat";
+		for (const std::string quote : { "'", "\"", "" }) {
+			s_problem failure{ problem_kind::no_access, {}, 0, "cannot open " + quote + path + quote + ", Windows error 5" };
+			explain(failure);
+			CHECK(failure.m_text == "File access failed: cannot open " + quote + "(path)" + quote + ", Windows error 5.");
+		}
+	}
+}
+
+TEST(plain_game_problems) {
+	s_problem missing{ problem_kind::game_unreadable };
+	explain(missing);
+	CHECK(missing.m_text == "Genshin's files could not be read.");
+	s_problem changed{ problem_kind::game_unreadable, {}, 0, "the game was updated meanwhile" };
+	explain(changed);
+	CHECK(changed.m_text == "Genshin was updated while this app was open. Choose the mod again.");
+
+	const std::string path = "C:" "\\Us" "ers\\somebody\\game\\config.ini";
+	s_problem bad{ problem_kind::game_unreadable, path, 7, "unexpected entry in \"" + path + "\" (error 13)" };
+	explain(bad);
+	CHECK(bad.m_text == "Genshin (config.ini, line 7): unexpected entry in \"(path)\" (error 13).");
+	s_problem denied{ problem_kind::no_access, "probe.blk", 0, "probe.blk cannot be opened, error 5." };
+	explain(denied);
+	CHECK(denied.m_text == "File access failed: probe.blk cannot be opened, error 5.");
+
+	CHECK(!material_slots_note("Body", "Body", 1, 1));
+	auto fewer = material_slots_note("Outfit", "Body", 2, 3);
+	CHECK(fewer && !fewer->m_blocks && fewer->m_kind == problem_kind::not_supported && fewer->m_subject == "Outfit");
+	if (fewer) {
+		explain(*fewer);
+		CHECK(fewer->m_text.find("Body") != std::string::npos && fewer->m_text.find("2 material slots") != std::string::npos && fewer->m_text.find("3 mesh parts") != std::string::npos);
+		CHECK(fewer->m_text.find("last material") != std::string::npos && fewer->m_text.find("updat") == std::string::npos);
+	}
+	auto extra = material_slots_note("Outfit", "Body", 4, 2);
+	CHECK(extra && !extra->m_blocks && extra->m_kind == problem_kind::not_supported);
+	if (extra) {
+		explain(*extra);
+		CHECK(extra->m_text.find("4 material slots") != std::string::npos && extra->m_text.find("2 mesh parts") != std::string::npos && extra->m_text.find("extra slots stay unused") != std::string::npos);
+	}
+	auto none = guarded([] { material_slots_note("Outfit", "Body", 0, 2); });
+	CHECK(none && none->m_blocks && none->m_kind == problem_kind::game_unreadable);
+}
+
+TEST(plain_game_file) {
+	const auto path = work / "probe.blk";
+	auto missing = guarded([&] { c_input_file file(path); });
+	CHECK(missing && missing->m_kind == problem_kind::game_unreadable);
+	if (missing) {
+		explain(*missing);
+		CHECK(missing->m_text.find("probe.blk") != std::string::npos && missing->m_text.find("error 2") != std::string::npos);
+		CHECK(missing->m_detail.find("plain_game_file") == std::string::npos);
+	}
+	std::ofstream(path) << "x";
+	auto short_read = guarded([&] { c_input_file(path).read(0, 2); });
+	CHECK(short_read && short_read->m_kind == problem_kind::game_unreadable);
+	if (short_read) {
+		explain(*short_read);
+		CHECK(short_read->m_text.find("probe.blk") != std::string::npos && short_read->m_text.find("shorter than expected") != std::string::npos);
+	}
+}
+
+TEST(plain_game_preview) {
+	const auto mod = work / "mod", game = work / "game";
+	std::filesystem::create_directories(game / "StreamingAssets" / "AssetBundles" / "blocks");
+	std::filesystem::create_directory(mod);
+	std::ofstream(mod / "mod.ini") <<
+		"[TextureOverrideBodyPosition]\nhash = 11111111\nvb0 = ResourcePosition\n"
+		"[TextureOverrideBodyBlend]\nhash = 22222222\nvb1 = ResourceBlend\ndraw = 3, 0\n"
+		"[TextureOverrideBodyTexcoord]\nhash = 33333333\nvb1 = ResourceTexcoord\n"
+		"[TextureOverrideBodyIB]\nhash = abcdef01\nhandling = skip\n"
+		"[TextureOverrideBody]\nhash = abcdef01\nmatch_first_index = 0\nib = ResourceIB\ndrawindexed = 3, 0, 0\n"
+		"[ResourcePosition]\nstride = 40\nfilename = Position.buf\n"
+		"[ResourceBlend]\nstride = 32\nfilename = Blend.buf\n"
+		"[ResourceTexcoord]\nstride = 12\nfilename = Texcoord.buf\n"
+		"[ResourceIB]\nformat = DXGI_FORMAT_R16_UINT\nfilename = Body.ib\n";
+	std::ofstream(mod / "Position.buf", std::ios::binary) << std::string(3 * 40, '\0');
+	std::ofstream(mod / "Texcoord.buf", std::ios::binary) << std::string(3 * 12, '\0');
+	const float blends[3][8] = { { 1.f }, { 1.f }, { 1.f } };
+	std::ofstream(mod / "Blend.buf", std::ios::binary).write(reinterpret_cast<const char*>(blends), sizeof(blends));
+	std::ofstream(mod / "Body.ib", std::ios::binary).write("\0\0\1\0\2\0", 6);
+	const auto picture = open_preview(mod, game)->draw({}, 32, {});
+	CHECK(!picture.m_width && picture.m_problems.size() == 1);
+	if (!picture.m_problems.empty()) {
+		const auto& failure = picture.m_problems.front();
+		CHECK(failure.m_kind == problem_kind::game_unreadable && failure.m_blocks);
+		CHECK(failure.m_text.find("asset index of the game is missing") != std::string::npos);
+	}
 }
