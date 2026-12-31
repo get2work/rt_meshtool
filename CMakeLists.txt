@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 4.2) # the first one that knows visual studio 202
 
 include(cmake/vcpkg.cmake) # before project(), which reads the toolchain
 
-project(rt_meshtool VERSION 0.1.4 LANGUAGES C CXX RC)
+project(rt_meshtool VERSION 0.1.5 LANGUAGES C CXX RC)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "rt_meshtool needs msvc and x64, see README.md")

@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <system_error>
 #include <utility>
 
 #include "core/mod/mod_files.h"
@@ -291,21 +292,52 @@ namespace rt_meshtool {
 		return meshes;
 	}
 
-	bool c_mesh_reader::find_resource(const std::string& name, uint32_t line, s_resource& resource) {
+	static bool missing_normal_file(const s_ini_section& section, const std::filesystem::path& folder, const std::filesystem::path& path) {
+		namespace fs = std::filesystem;
+		if (std::ranges::count(section.m_body, std::string_view("filename"), &s_ini_item::m_key) != 1)
+			return false;
+		for (const auto& item : section.m_body)
+			if (!item.m_branches.empty() || item.m_key == "stride" || (item.m_key == "type" && lower_case(item.m_value) != "texture2d"))
+				return false;
+		const auto name = lower_case(mod_files::shown(path.filename()));
+		const auto kind = kind_in(name);
+		if ((kind && *kind != texture_kind::normal_map) || name.ends_with("light.dds") || path.native().find_first_of(L"\"<>|?*") != std::wstring::npos)
+			return false;
+
+		// state_of also reports directories and errors as missing. only an absent file can be left out
+		auto at = folder;
+		for (const auto& part : path) {
+			at /= part;
+			std::error_code error;
+			const auto type = fs::symlink_status(at, error).type();
+			if (type == fs::file_type::not_found)
+				return error == std::errc::no_such_file_or_directory;
+			if (error || type != fs::file_type::directory)
+				return false;
+		}
+		return false;
+	}
+
+	bool c_mesh_reader::find_resource(const std::string& name, uint32_t line, s_resource& resource, bool optional_normal) {
 		auto lower = lower_case(trimmed(name));
 		for (const std::string_view word : { "ref ", "copy " })
 			if (lower.starts_with(word))
 				lower = trimmed(std::string_view(lower).substr(word.size()));
 		const auto* const section = lower.starts_with("resource") ? m_ini.find(lower) : nullptr;
 		if (!section)
-			return refuse(line, "'" + shortened(name) + "' is no resource of this file");
+			return optional_normal || refuse(line, "'" + shortened(name) + "' is no resource of this file");
 		const auto* const file = find_key(section->m_body, "filename");
 		if (!file)
 			return refuse(section->m_line, "[" + section->m_name + "] names no file");
 		const auto path = mod_files::inside(m_file, file->m_value);
 		if (!path)
 			return refuse(file->m_line, "this file lies outside of the mod's folder");
-		if (mod_files::state_of(m_folder, *path) == mod_files::file_state::missing) {
+		const auto state = mod_files::state_of(m_folder, *path);
+		if (state == mod_files::file_state::link)
+			return refuse(file->m_line, mod_files::shown(*path) + " is a link and not a file");
+		if (state == mod_files::file_state::missing) {
+			if (optional_normal && missing_normal_file(*section, m_folder, *path))
+				return true;
 			m_problem = { problem_kind::file_missing, mod_files::shown(*path), 0, "named in " + mod_files::shown(m_file) + ", line " + std::to_string(file->m_line) };
 			return false;
 		}
@@ -441,7 +473,19 @@ namespace rt_meshtool {
 		return result;
 	}
 
-	bool c_mesh_reader::set_texture(const s_ini_item& item, std::string_view slot, s_state& state) {
+	static bool is_optional_normal(std::string_view slot, std::string_view value) {
+		if (value.starts_with("ref ") || value.starts_with("copy "))
+			value = trimmed(value.substr(value.find(' ') + 1));
+		const auto valid = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; };
+		if (!value.starts_with("resource") || value == "resource" || !std::ranges::all_of(value, valid))
+			return false;
+		constexpr std::string_view normal = "normalmap";
+		if (slot == normal)
+			return true;
+		return is_texture_slot(slot) && value.ends_with(normal) && !kind_in(value.substr(0, value.size() - normal.size()));
+	}
+
+	bool c_mesh_reader::set_texture(const s_ini_item& item, std::string_view slot, s_state& state, bool on) {
 		const auto value = lower_case(item.m_value);
 		const bool pixel = slot.starts_with("ps-t");
 		if (value == "null") {
@@ -458,8 +502,14 @@ namespace rt_meshtool {
 			}
 		}
 		s_resource resource;
-		if (!find_resource(item.m_value, item.m_line, resource))
+		if (!find_resource(item.m_value, item.m_line, resource, is_optional_normal(slot, value)))
 			return false;
+		if (resource.m_file.empty()) {
+			state.m_slots.erase(slot);
+			if (on)
+				m_missing_normals.try_emplace(item.m_line, shortened(item.m_value));
+			return true;
+		}
 		const auto name = lower_case(mod_files::shown(resource.m_file.filename()));
 		auto kind = pixel ? kind_in(name) : kind_in(slot);
 		if (!kind && name.ends_with("light.dds"))
@@ -595,7 +645,7 @@ namespace rt_meshtool {
 				return refuse(item.m_line, "no empty resource named '" + shortened(key) + "' for this texture slot");
 		}
 		if (slot || (key.starts_with(loader) && kind_in(key)))
-			return set_texture(item, slot ? key : key.substr(loader.size()), state);
+			return set_texture(item, slot ? key : key.substr(loader.size()), state, on);
 		if (key == "run" && is_loader_list(value))
 			return true;
 		if (key == "run" && is_own_list(m_ini, item)) {
@@ -1128,6 +1178,8 @@ namespace rt_meshtool {
 		}
 		for (const auto& each : m_left_out)
 			warnings.push_back({ problem_kind::not_supported, subject, each.m_line, "'" + each.m_command + "' is left out, it does not change the shape", false });
+		for (const auto& [line, name] : m_missing_normals)
+			warnings.push_back({ problem_kind::not_supported, subject, line, "the normal map '" + name + "' is missing, the game's own stays", false });
 		for (const uint32_t line : m_cut_draws)
 			warnings.push_back({ problem_kind::file_damaged, subject, line, "it draws more triangles than its index file has, those are left out", false });
 		return true;

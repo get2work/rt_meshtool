@@ -90,10 +90,10 @@ namespace rt_meshtool {
 		bool run(const std::vector<s_ini_item>& body, s_state& state, const std::string& condition, bool on, int depth);
 		bool run_if(const s_ini_item& item, s_state& state, const std::string& condition, bool on, int depth);
 		bool run_command(const s_ini_item& item, s_state& state, const std::string& condition, bool on, int depth);
-		bool set_texture(const s_ini_item& item, std::string_view slot, s_state& state);
+		bool set_texture(const s_ini_item& item, std::string_view slot, s_state& state, bool on);
 		bool run_section(const s_ini_section& section, s_state& state);
 
-		bool find_resource(const std::string& name, uint32_t line, s_resource& resource);
+		bool find_resource(const std::string& name, uint32_t line, s_resource& resource, bool optional_normal = false);
 		std::optional<std::vector<uint8_t>> load(const s_resource& resource);
 		bool read_buffer(const std::optional<s_place>& place, const s_ini_section& section, std::string_view what, std::span<const uint32_t> strides, std::vector<uint8_t>& bytes, uint32_t& stride);
 		bool read_vertices(const s_component& component, const s_state& position, s_mod_mesh& mesh);
@@ -123,6 +123,7 @@ namespace rt_meshtool {
 			std::string m_command;
 		};
 		std::vector<s_left_out> m_left_out; // commands that do not change the shape
+		std::map<uint32_t, std::string> m_missing_normals;
 		std::vector<uint32_t> m_cut_draws;  // that draw more indices than their file has
 		bool m_buffers_switch = false; // the vertex buffers depend on a toggle, so draws that are off belong to other ones
 	};

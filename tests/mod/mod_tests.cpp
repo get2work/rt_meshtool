@@ -441,6 +441,59 @@ ResourceSaved = null
 	check_draws(made::replaced(text, "ps-t0 == 12345", "ps-t0 != 123"));
 }
 
+TEST(mod_optional_normal) {
+	const auto folder = work / "DanicaMod";
+	made::write_files(folder);
+	made::write(folder / "HeadNormalMap.dds", made::dds(4, 4, 98, made::bytes(16, 3)));
+	const auto check_slot = [&](const std::string& slot, const std::string& value, const std::string& section) {
+		const auto assignment = slot + " = " + value;
+		const auto text = made::replaced(made::ini(), "drawindexed = 6, 0, 0", slot + " = ResourceHeadNormalMap\ndrawindexed = 3, 0, 0\n"
+			"run = CommandListBangs\nrun = CommandListBangs\ndrawindexed = 3, 3, 0") +
+			"[ResourceHeadNormalMap]\nfilename = HeadNormalMap.dds\n[CommandListBangs]\n" + assignment + "\n" + section;
+		made::write(folder / "Danica.ini", text);
+		const auto warned = [line = line_of(text, assignment)](const std::vector<s_problem>& problems) {
+			return problems.size() == 1 && !problems[0].m_blocks && problems[0].m_subject == "DanicaMod\\Danica.ini" &&
+				problems[0].m_line == line && !problems[0].m_detail.empty();
+		};
+		const auto info = inspect_mod(work);
+		CHECK(info.m_meshes.size() == 1 && warned(info.m_problems));
+		const auto mod = read(work);
+		CHECK(mod && warned(mod->m_warnings) && mod->m_meshes.size() == 1 && mod->m_meshes[0].m_parts.size() == 4);
+		if (!mod || mod->m_meshes.size() != 1 || mod->m_meshes[0].m_parts.size() != 4)
+			return;
+		const auto& parts = mod->m_meshes[0].m_parts;
+		constexpr auto normal = static_cast<size_t>(texture_kind::normal_map);
+		CHECK(parts[0].m_drawn && parts[0].m_textures[normal] == L"DanicaMod\\HeadNormalMap.dds");
+		CHECK(parts[1].m_drawn && (parts[1].m_indices == std::vector<uint32_t>{ 1, 3, 2 }) && parts[1].m_textures[normal].empty());
+		CHECK(parts[1].m_textures[diffuse] == L"DanicaMod\\HeadDiffuse.dds" && parts[1].m_textures[light_map] == L"DanicaMod\\HeadLightMap.dds");
+	};
+	check_slot("ps-t2", "ResourceDanicaBangsANormalMap", "");
+	check_slot("ps-t127", "ReF ResourceBangsNORMALMAP", "");
+	check_slot("ps-t3", "COPY ResourceBangsNormalMap", "[ResourceBangsNormalMap]\nfilename = gone.dds\n");
+	check_slot("Resource\\GIMI\\NormalMap", "ref ResourceBangs", "");
+	check_slot("Resource\\GIMI\\NormalMap", "ResourceBangs", "[ResourceBangs]\nfilename = gone.dds\n");
+}
+
+TEST(mod_optional_normal_refusals) {
+	made::write_files(work);
+	const auto refused = [&](const std::string& text, std::string_view at) {
+		made::write(work / "made.ini", text);
+		const auto first = refusal(work);
+		CHECK(first.m_kind == problem_kind::not_supported && first.m_subject == "made.ini" && first.m_line == line_of(text, at));
+		s_problem problem;
+		CHECK(!read_mod(work, {}, {}, problem) && problem.m_blocks && problem.m_line == first.m_line && problem.m_detail == first.m_detail);
+	};
+	for (const auto from : { "ResourceMadeHeadIB", "ResourceMadePosition", "ResourceMadeHeadDiffuse" })
+		refused(made::replaced(made::ini(), from, "ResourceMissingNormalMap"), "ResourceMissingNormalMap");
+	const auto text = made::replaced(made::ini(), "drawindexed = 6, 0, 0", "ps-t2 = ResourceMissingNormalMap\ndrawindexed = 6, 0, 0");
+	refused(made::replaced(text, "ps-t2", "ps-t128"), "ps-t128");
+	refused(made::replaced(text, "ResourceMissingNormalMap", "MissingNormalMap"), "ps-t2");
+	refused(made::replaced(text, "ResourceMissingNormalMap", "ResourceMissingDiffuse"), "ps-t2");
+	refused(made::replaced(text, "ResourceMissingNormalMap", "ResourceMissingNormalMapDiffuse"), "ps-t2");
+	refused(text + "[ResourceMissingNormalMap]\ntype = Texture2D\n", "[ResourceMissingNormalMap]");
+	refused(text + "[ResourceMissingNormalMap]\nfilename = ..\\outside.dds\n", "filename = ..");
+}
+
 TEST(mod_shader_filter_role) {
 	made::write_files(work);
 	made::write(work / "Plain.dds", made::dds(4, 4, 99, made::bytes(16, 7)));

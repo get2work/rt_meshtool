@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5 (released 2026-12-31)
+
+- Genshin Impact: when a mod references a missing optional normal map, Mesh Tool now warns and continues conversion. It keeps the game's normal map where available. Missing required mesh resources still stop conversion.
+
 ## 0.1.4 (released 2026-12-30)
 
 - Genshin Impact: browse Anastasya Layers v1.3 choices in tabs with thumbnails. The main preview takes priority while thumbnails load for smoother rotation.
