@@ -148,6 +148,7 @@ namespace rt_meshtool {
 		uint32_t m_uv_sets = 0;
 		std::vector<std::array<float, 2>> m_uvs;
 		std::vector<s_drawn_sub_mesh> m_sub_meshes; // one for each of the game's, except between drawn_parts and join_parts
+		bool m_empty = false; // draws nothing with these options: one degenerate triangle keeps the game's part hidden
 	};
 
 	/*
@@ -170,4 +171,14 @@ namespace rt_meshtool {
 	* @brief After all textures are packed, puts each range back together with its new indices in draw order.
 	*/
 	void join_parts(s_drawn_mesh& mesh, std::span<const uint32_t> materials);
+
+	/*
+	* @param meshes - one pointer for each mesh of the mod, null where it stays the game's or is left out.
+	* @brief A mesh hidden by the options is skipped with a warning; only when none draws is the whole picture refused.
+	* @return True when at least one mesh is present but none of them draws anything.
+	*/
+	bool all_hidden(std::span<const s_drawn_mesh* const> meshes);
+
+	/* @brief The nonblocking warning for one mesh that draws nothing with the chosen options. */
+	s_problem hidden_mesh_note(const std::string& name);
 }

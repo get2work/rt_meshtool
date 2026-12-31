@@ -363,6 +363,8 @@ namespace rt_meshtool {
 							throw s_refused{ problem };
 						clamp_material_slots(slots, replaced.m_materials.size());
 						meshes[index] = &*drawn;
+						if (drawn->m_empty)
+							mod->m_warnings.push_back(hidden_mesh_note(mesh->m_name));
 						require_data(slots.size() == drawn->m_sub_meshes.size(), "a drawn part has no material slot");
 						expanded[index].reserve(slots.size());
 						for (uint32_t i = 0; i < slots.size(); ++i) {
@@ -378,6 +380,8 @@ namespace rt_meshtool {
 							parts.push_back(part);
 						}
 					}
+					if (all_hidden(meshes))
+						throw s_refused{ { problem_kind::not_supported, {}, 0, "with these options it draws nothing" } };
 					const size_t face = picture_number(mod->m_face_diffuse, files);
 					// check that the pictures fit, but draw from their files with the original coordinates
 					auto notes = share(parts, meshes, files, face, cancel);

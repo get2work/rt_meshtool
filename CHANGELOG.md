@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.7 (released 2026-12-31)
+
+- Genshin Impact: when a mod's parts match more than one character in the installed game, Mesh Tool now picks the character that covers the most parts instead of the first partial match. Mods whose accessory mesh is shared between characters convert fully to the right character.
+- Genshin Impact: toggling off an accessory that draws nothing no longer blanks the whole preview or refuses conversion. That part is hidden with a note and the rest still draws. Preview and conversion are refused only when every part is empty.
+
 ## 0.1.6 (released 2026-12-31)
 
 - When a preview or conversion fails, Mesh Tool now shows the actual reason instead of a generic "the game is being updated" message. A failed preview offers **Copy details** to copy the full report. File paths are replaced with `(path)` in these messages.

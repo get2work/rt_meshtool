@@ -19,6 +19,7 @@ namespace rt_meshtool {
 		explicit c_model_search(const c_game& game) : m_game(game) {} // the game has to stay
 
 		std::optional<s_game_model> find(const s_replaced_mesh& mesh, std::stop_token cancel, s_problem& problem) override;
+		std::optional<s_game_model> find_best(std::span<const s_replaced_mesh> meshes, std::stop_token cancel, s_problem& problem) override;
 
 	private:
 		s_game_model describe(uint32_t prefab) const;

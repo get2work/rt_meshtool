@@ -6,7 +6,7 @@ Converts Genshin Impact character mods (GIMI folders or `.zip`) into model files
 
 ## Download
 
-Download [Mesh Tool v0.1.6 for Windows x64](https://github.com/get2work/rt_meshtool/releases/tag/v0.1.6). The files are separate:
+Download [Mesh Tool v0.1.7 for Windows x64](https://github.com/get2work/rt_meshtool/releases/tag/v0.1.7). The files are separate:
 
 - `rt_meshtool.exe` — the standalone app. Most people only need this file.
 - `rt_meshtool_cli.exe` — optional command-line tool for tests and developers.

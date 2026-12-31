@@ -901,6 +901,23 @@ namespace {
 		std::vector<std::string> m_asked;
 		bool m_broken = false;
 	};
+
+	// two characters show the same bow; only the second has the body and hair too
+	class c_shared_source : public c_model_source {
+	public:
+		std::optional<s_game_model> find(const s_replaced_mesh& mesh, std::stop_token, s_problem&) override {
+			for (const auto& model : m_models)
+				for (const auto& each : model.m_meshes)
+					if (each.m_hashes.m_position == mesh.m_hashes.m_position)
+						return model;
+			return std::nullopt;
+		}
+
+		std::vector<s_game_model> m_models{
+			{ "first", "First", "default", "Default", 1, { { "Bow", { 1, 2, 3, {} } }, { "Arrow", { 10, 11, 12, {} } } } },
+			{ "second", "Second", "default", "Default", 2, { { "Bow", { 1, 2, 3, {} } }, { "Body", { 4, 5, 6, {} } }, { "Hair", { 7, 8, 9, {} } }, { "Quiver", { 13, 14, 15, {} } } } },
+		};
+	};
 }
 
 TEST(recognise_meshes) {
@@ -909,7 +926,7 @@ TEST(recognise_meshes) {
 	const s_replaced_mesh hair{ "A", { 4, 5, 6, 99 }, { 0 } }, body{ "B", { 1, {}, 3, 98 }, { 0, 10 } }, stranger{ "C", { 11, 12, 13, 97 }, { 0 } }, eyes{ "D", { 7, 8, 9, {} }, { 0 } };
 	auto result = recognise(std::vector{ hair, body }, source, {}, problem);
 	CHECK(result && result->m_model.m_character_id == "someone" && (result->m_meshes == std::vector<size_t>{ 1, 0 }));
-	CHECK((source.m_asked == std::vector<std::string>{ "B" })); // the one with the most parts first
+	CHECK((source.m_asked == std::vector<std::string>{ "B", "A" })); // the most parts first, but every mesh is asked
 
 	CHECK(!recognise(std::vector{ stranger }, source, {}, problem) && problem.m_kind == problem_kind::unknown_character);
 	result = recognise(std::vector{ body, stranger }, source, {}, problem); // the stranger is left out with a note
@@ -925,4 +942,20 @@ TEST(recognise_meshes) {
 	CHECK(!recognise(std::vector{ hair, bare_body }, source, {}, problem) && problem.m_kind == problem_kind::not_supported && problem.m_detail.find("incomplete") != std::string::npos);
 	source.m_broken = true;
 	CHECK(!recognise(std::vector{ body }, source, {}, problem) && problem.m_kind == problem_kind::game_unreadable);
+}
+
+// a shared mesh must not pick the character that fits the least of the mod
+TEST(recognise_best_coverage) {
+	c_shared_source source;
+	s_problem problem;
+	const s_replaced_mesh bow{ "Bow", { 1, 2, 3, 90 }, { 0, 10, 20 } }, body{ "Body", { 4, 5, 6, 91 }, { 0 } }, hair{ "Hair", { 7, 8, 9, 92 }, { 0 } };
+	const auto result = recognise(std::vector{ bow, body, hair }, source, {}, problem);
+	CHECK(result && result->m_model.m_character_id == "second");
+	CHECK(result && (result->m_meshes == std::vector<size_t>{ 0, 1, 2 }) && result->m_warnings.empty());
+
+	// equal coverage: both characters fit two of these three meshes, and the first found wins
+	const s_replaced_mesh arrow{ "Arrow", { 10, 11, 12, 93 }, { 0 } }, quiver{ "Quiver", { 13, 14, 15, 94 }, { 0 } };
+	const auto tie = recognise(std::vector{ bow, arrow, quiver }, source, {}, problem);
+	CHECK(tie && tie->m_model.m_character_id == "first");
+	CHECK(tie && (tie->m_meshes == std::vector<size_t>{ 0, 1, left_out }) && tie->m_warnings.size() == 1);
 }

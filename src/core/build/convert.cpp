@@ -226,10 +226,18 @@ namespace rt_meshtool {
 				throw s_refused{ problem };
 			clamp_material_slots(target.m_slots, target.m_materials.size());
 			target.m_drawn = std::move(*drawn);
+			if (target.m_drawn.m_empty)
+				m_mod.m_warnings.push_back(hidden_mesh_note(name));
 			m_targets.push_back(std::move(target));
 		}
 		if (m_targets.empty())
 			throw s_refused{ m_mod.m_warnings.back() };
+		std::vector<const s_drawn_mesh*> drawn;
+		drawn.reserve(m_targets.size());
+		for (const auto& target : m_targets)
+			drawn.push_back(&target.m_drawn);
+		if (all_hidden(drawn))
+			throw s_refused{ { problem_kind::not_supported, {}, 0, "with these options it draws nothing" } };
 
 		for (auto& binding : bind_attachments(*m_game, m_prefab, m_mod, m_mod.m_warnings)) {
 			const uint32_t mask = hidden_slots(binding, m_mod);

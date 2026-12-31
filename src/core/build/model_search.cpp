@@ -93,6 +93,16 @@ namespace rt_meshtool {
 		return same(wanted.m_hashes.m_position, hashes.m_position) && same(wanted.m_hashes.m_blend, hashes.m_blend) && same(wanted.m_hashes.m_texcoord, hashes.m_texcoord);
 	}
 
+	// the buffers as describe gives them, so coverage counts what recognise counts
+	static s_buffer_hashes as_model_hashes(const s_mesh_hashes& hashes) {
+		return { hashes.m_position, hashes.m_blend, hashes.m_texcoord ? std::optional(hashes.m_texcoord) : std::nullopt, std::nullopt };
+	}
+
+	static bool covers(const s_buffer_hashes& wanted, const s_buffer_hashes& found) {
+		const auto fits = [](const std::optional<uint32_t>& a, const std::optional<uint32_t>& b) { return !a || a == b; };
+		return fits(wanted.m_position, found.m_position) && fits(wanted.m_blend, found.m_blend) && fits(wanted.m_texcoord, found.m_texcoord);
+	}
+
 	std::optional<s_game_model> c_model_search::find(const s_replaced_mesh& mesh, std::stop_token cancel, s_problem& problem) {
 		const auto& wanted = mesh.m_hashes;
 		if (!wanted.m_position && !wanted.m_blend && !wanted.m_texcoord)
@@ -153,6 +163,127 @@ namespace rt_meshtool {
 		if (!readable)
 			problem = { problem_kind::game_unreadable, {}, 0, "none of the characters could be read" };
 		return std::nullopt;
+	}
+
+	std::optional<s_game_model> c_model_search::find_best(std::span<const s_replaced_mesh> meshes, std::stop_token cancel, s_problem& problem) {
+		std::vector<const s_replaced_mesh*> wanted;
+		for (const auto& mesh : meshes)
+			if (mesh.m_hashes.m_position || mesh.m_hashes.m_blend || mesh.m_hashes.m_texcoord)
+				wanted.push_back(&mesh);
+		if (wanted.empty())
+			return std::nullopt;
+		const auto candidates = find_candidates(m_game);
+		if (candidates.empty()) {
+			problem = { problem_kind::game_unknown, {}, 0, "the known characters are not in the index of this game" };
+			return std::nullopt;
+		}
+
+		// one pass over the characters: each mesh is read once, however many parts of the mod name it
+		struct s_parsed {
+			std::vector<uint32_t> m_first_indices;
+			std::optional<s_mesh_hashes> m_hashes; // only read when a part narrows the search to this mesh
+			bool m_bad = false;
+		};
+		std::map<std::pair<uint32_t, int64_t>, s_parsed> known;
+		std::mutex lock;
+		std::atomic<size_t> readable = 0;
+		const auto parsed = [&](uint32_t bundle, int64_t id, bool with_hashes) {
+			const std::pair key(bundle, id);
+			{
+				const std::lock_guard guard(lock);
+				if (const auto entry = known.find(key); entry != known.end()) {
+					const auto& data = entry->second;
+					if (data.m_bad || !with_hashes || data.m_hashes || data.m_first_indices.empty())
+						return data;
+				}
+			}
+			s_parsed data;
+			try {
+				data.m_first_indices = read_first_indices(m_game, bundle, id);
+				if (with_hashes && !data.m_first_indices.empty())
+					data.m_hashes = mesh_hashes(load_mesh(load_file(m_game, bundle), id));
+			} catch (const c_data_error&) {
+				data.m_bad = true; // a layout that no character has
+			}
+			const std::lock_guard guard(lock);
+			known[key] = data;
+			return data;
+		};
+
+		std::vector<size_t> coverage(candidates.size(), 0);
+		std::vector<uint8_t> shows(candidates.size(), 0);
+		const auto tally = [&](size_t slot) {
+			const auto prefab = read_prefab(m_game, candidates[slot]);
+			++readable;
+			bool any = false;
+			for (const auto& renderer : prefab.m_renderers) {
+				const auto source = prefab.bundle_of(renderer.m_mesh);
+				if (!source)
+					continue;
+				auto data = parsed(*source, renderer.m_mesh.m_id, false);
+				if (data.m_bad || data.m_first_indices.empty())
+					continue;
+				bool narrows = false;
+				for (const auto* mesh : wanted)
+					if (std::includes(data.m_first_indices.begin(), data.m_first_indices.end(), mesh->m_first_indices.begin(), mesh->m_first_indices.end())) {
+						narrows = true;
+						break;
+					}
+				if (!narrows)
+					continue;
+				data = parsed(*source, renderer.m_mesh.m_id, true);
+				if (data.m_bad || !data.m_hashes)
+					continue;
+				for (const auto* mesh : wanted)
+					if (std::includes(data.m_first_indices.begin(), data.m_first_indices.end(), mesh->m_first_indices.begin(), mesh->m_first_indices.end()) &&
+						same(mesh->m_hashes.m_position, data.m_hashes->m_position) && same(mesh->m_hashes.m_blend, data.m_hashes->m_blend) && same(mesh->m_hashes.m_texcoord, data.m_hashes->m_texcoord)) {
+						any = true;
+						break;
+					}
+				if (any)
+					break;
+			}
+			if (!any)
+				return;
+			shows[slot] = 1;
+			// how many of the mod's meshes this character has, by their buffers alone
+			std::vector<uint8_t> counted(wanted.size(), 0);
+			for (const auto& renderer : prefab.m_renderers) {
+				const auto source = prefab.bundle_of(renderer.m_mesh);
+				if (!source)
+					continue;
+				const auto data = parsed(*source, renderer.m_mesh.m_id, true);
+				if (data.m_bad || !data.m_hashes)
+					continue;
+				const auto found = as_model_hashes(*data.m_hashes);
+				for (size_t i = 0; i < wanted.size(); ++i)
+					if (!counted[i] && covers(wanted[i]->m_hashes, found))
+						counted[i] = 1;
+			}
+			coverage[slot] = static_cast<size_t>(std::count(counted.begin(), counted.end(), uint8_t{ 1 }));
+		};
+
+		in_parallel(candidates.size(), 0, cancel, [&](size_t i) {
+			try {
+				tally(i);
+			} catch (const c_data_error&) {
+				// not every bundle in the list is a character
+			}
+		});
+		if (cancel.stop_requested())
+			return std::nullopt;
+
+		// the first in their order counts, whatever thread is faster
+		size_t best = candidates.size();
+		for (size_t i = 0; i < candidates.size(); ++i)
+			if (shows[i] && (best == candidates.size() || coverage[i] > coverage[best]))
+				best = i;
+		if (best == candidates.size()) {
+			if (!readable)
+				problem = { problem_kind::game_unreadable, {}, 0, "none of the characters could be read" };
+			return std::nullopt;
+		}
+		return describe(candidates[best]);
 	}
 
 	s_game_model c_model_search::describe(uint32_t bundle) const {

@@ -85,14 +85,28 @@ namespace rt_meshtool {
 			if (std::ranges::all_of(weights, [](float weight) { return weight >= 0.f && std::isfinite(weight); }) && std::ranges::max(weights) > 0.f) {
 				place[0] = 0;
 				drawn.m_sub_meshes.front().m_indices = { 0, 0, 0 };
+				drawn.m_empty = true;
 			}
 		}
 		uint32_t next = 0;
 		for (auto& each : place)
 			if (each != unused)
 				each = next++;
-		if (!next)
-			return refuse("with these options it draws nothing");
+		if (!next) {
+			// hidden by the options, it still replaces the game's mesh with a triangle that covers nothing, as new_mesh does for a hidden part
+			if (materials && count && mesh.m_uv_sets && !drawn.m_sub_meshes.empty() &&
+				mesh.m_blends.size() == count && mesh.m_colors.size() == count && mesh.m_uvs.size() == count * mesh.m_uv_sets) {
+				const auto& weights = mesh.m_blends[0].m_weights;
+				if (std::ranges::all_of(weights, [](float weight) { return weight >= 0.f && std::isfinite(weight); }) && std::ranges::max(weights) > 0.f) {
+					place[0] = 0;
+					next = 1;
+					drawn.m_sub_meshes.front().m_indices = { 0, 0, 0 };
+					drawn.m_empty = true;
+				}
+			}
+			if (!next)
+				return refuse("with these options it draws nothing");
+		}
 		if (mesh.m_blends.size() != count || mesh.m_colors.size() != count || mesh.m_uvs.size() != count * mesh.m_uv_sets)
 			return refuse("its buffers have different numbers of vertices");
 
@@ -158,5 +172,21 @@ namespace rt_meshtool {
 			first = end;
 		}
 		parts.resize(count);
+	}
+
+	bool all_hidden(std::span<const s_drawn_mesh* const> meshes) {
+		bool present = false;
+		for (const auto* const mesh : meshes) {
+			if (!mesh)
+				continue;
+			present = true;
+			if (!mesh->m_empty)
+				return false;
+		}
+		return present;
+	}
+
+	s_problem hidden_mesh_note(const std::string& name) {
+		return { problem_kind::not_supported, name, 0, name + " draws nothing with these options and is hidden", false };
 	}
 }

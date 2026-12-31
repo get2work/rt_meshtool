@@ -38,6 +38,14 @@ namespace rt_meshtool {
 		* @return Nothing if no character has this mesh.
 		*/
 		virtual std::optional<s_game_model> find(const s_replaced_mesh& mesh, std::stop_token cancel, s_problem& problem) = 0;
+
+		/*
+		* @param meshes - all meshes of the mod.
+		* @brief The character that fits the most of them; of equal ones the first found, so the result stays stable.
+		* The default asks find for each mesh; a source that reads the game can look at all of them in one pass.
+		* @return Nothing if no character has any of the meshes, with a blocking problem only for a game that cannot be read.
+		*/
+		virtual std::optional<s_game_model> find_best(std::span<const s_replaced_mesh> meshes, std::stop_token cancel, s_problem& problem);
 	};
 
 	struct s_recognised {
