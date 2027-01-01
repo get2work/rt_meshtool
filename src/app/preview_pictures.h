@@ -17,6 +17,31 @@
 
 #include "core/convert.h"
 
+struct s_preview_camera {
+	uint32_t m_side = 0;
+	float m_yaw = 0.f, m_pitch = 0.f, m_zoom = 1.f, m_pan_x = 0.f, m_pan_y = 0.f;
+	int m_pose = 0;
+
+	bool operator==(const s_preview_camera&) const = default;
+};
+
+// Optional. Owns the imported image and its target. Draw and reset only between frames.
+class c_preview_target {
+public:
+	virtual ~c_preview_target() = default;
+	// Worker only. Prepare immutable data without touching the window's device or target state.
+	struct s_prepared {
+		virtual ~s_prepared() = default;
+		bool m_can_pose = false;
+	};
+	virtual std::shared_ptr<const s_prepared> prepare(const rt_meshtool::s_saved_figure&, std::stop_token) { return {}; }
+	virtual fgui::image_handle draw_prepared(const rt_meshtool::s_saved_figure& replacement, const s_prepared*, const s_preview_camera& camera) {
+		return draw(&replacement, camera);
+	}
+	virtual void reset() = 0;
+	virtual fgui::image_handle draw(const rt_meshtool::s_saved_figure* replacement, const s_preview_camera& camera) = 0;
+};
+
 /*
 * @brief One rotating picture and a cache of option cards, each with its own lazy worker.
 * Belongs to one renderer and ends before it.
@@ -27,7 +52,8 @@ public:
 	* @param open - null: there are no pictures.
 	* @param wake - from either worker, one call at a time, when a picture is done.
 	*/
-	c_preview_pictures(fgui::c_renderer& renderer, rt_meshtool::open_preview_function* open, std::function<void()> wake);
+	c_preview_pictures(fgui::c_renderer& renderer, rt_meshtool::open_preview_function* open, std::function<void()> wake,
+		std::unique_ptr<c_preview_target> target = {});
 	~c_preview_pictures();
 	c_preview_pictures(const c_preview_pictures&) = delete;
 	c_preview_pictures& operator=(const c_preview_pictures&) = delete;
@@ -51,6 +77,9 @@ public:
 		bool m_failed = false;
 		std::string m_text;           // failure reason or partial preview warning
 		float m_retry_after = -1.f;   // seconds to retry an upload, negative: none
+		bool m_gpu = false;           // zoom and pan are already in the picture
+		std::string m_fallback;
+		bool m_can_pose = false;
 	};
 
 	/*
@@ -66,6 +95,14 @@ public:
 	// The current main source failure, until the next begin or main get. Never an upload retry.
 	const std::vector<rt_meshtool::s_problem>* failure() const;
 
+	/*
+	* @param pixel_side - fitted square in real pixels, before zoom. Pan in fractions of the square.
+	* @brief Request the next camera and return the last completed image.
+	*/
+	s_shown get_view(const std::vector<int>& options, float pixel_side, float yaw, float pitch, float zoom, float pan_x, float pan_y, bool request, int pose = 0);
+	void prepare_view(); // once before the renderer begins a visible frame
+	bool view_due();     // after end_frame, before the renderer rests
+
 	void end_frame(); // hands what was asked for to the workers
 	bool available() const { return m_wanted.m_open && !m_mod.empty(); }
 
@@ -75,19 +112,22 @@ private:
 		std::vector<uint32_t> m_options;
 		uint32_t m_pixels = 0;
 		float m_yaw = 0.f, m_pitch = 0.f;
+		bool m_figure = false; // prepare once per option set, independent of camera and target size
 
-		bool same_view(const s_job& other) const { return m_pixels == other.m_pixels && m_options == other.m_options; }
+		bool same_view(const s_job& other) const { return m_figure == other.m_figure && m_pixels == other.m_pixels && m_options == other.m_options; }
 		bool operator==(const s_job&) const = default;
 	};
 	struct s_done {
 		s_job m_job;
 		rt_meshtool::s_preview m_preview;
+		std::shared_ptr<const rt_meshtool::s_saved_figure> m_figure;
+		std::shared_ptr<const c_preview_target::s_prepared> m_prepared;
 	};
 	struct s_entry {
 		fgui::image_handle m_image{};
 		bool m_failed = false;
 		std::string m_text;
-		uint32_t m_frame = 0;
+		uint64_t m_used = 0;
 	};
 
 	s_job job_for(const std::vector<int>& options, float side) const;
@@ -103,7 +143,6 @@ private:
 	void schedule(s_worker& worker);
 	void prepare_cards(const rt_meshtool::c_preview_source& source, uint64_t revision, std::stop_token stop);
 	void work(s_worker& worker, std::stop_token stop);
-	void take_done();
 	void forget_large();
 	void forget_all();
 
@@ -116,10 +155,16 @@ private:
 	std::vector<s_job> m_asked;
 	std::optional<s_job> m_turn, m_last;
 	s_shown m_large;
+	std::unique_ptr<c_preview_target> m_target;
+	s_preview_camera m_camera, m_presented;
+	bool m_view_used = false;
+	std::optional<std::vector<uint32_t>> m_cpu_options; // source has no figure for these options
+	std::optional<std::chrono::steady_clock::time_point> m_gpu_retry_at;
 	std::optional<s_done> m_retry;
 	std::chrono::steady_clock::time_point m_retry_at;
 	rt_meshtool::s_preview m_pixels; // some sources return the same picture for every angle
-	uint32_t m_serial = 0, m_frame = 0;
+	uint32_t m_serial = 0;
+	uint64_t m_used = 0, m_frame_start = 0;
 	std::filesystem::path m_mod, m_game;
 
 	// shared with the workers

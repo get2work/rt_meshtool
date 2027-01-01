@@ -13,6 +13,7 @@
 
 #include "core/manifest.h"
 #include "system/files.h"
+#include "system/unpacking.h"
 
 namespace fs = std::filesystem;
 
@@ -21,11 +22,8 @@ namespace rt_meshtool {
 	static constexpr const wchar_t* lock_name = L"in_use";
 	static constexpr size_t longest_path = 240; // of a file, so that everybody can open it
 	static constexpr size_t longest_stem = 60;
-	static constexpr uint64_t largest_zip = 4ull << 30;
 
-	using file_handle = std::unique_ptr<void, decltype(&CloseHandle)>;
-
-	static file_handle open_file(const fs::path& path, DWORD access, DWORD share, DWORD how, DWORD flags = FILE_ATTRIBUTE_NORMAL) {
+	file_handle open_file(const fs::path& path, DWORD access, DWORD share, DWORD how, DWORD flags) {
 		const HANDLE file = CreateFileW(path.c_str(), access, share, nullptr, how, flags, nullptr);
 		return { file == INVALID_HANDLE_VALUE ? nullptr : file, &CloseHandle };
 	}
@@ -135,7 +133,7 @@ namespace rt_meshtool {
 		}
 	}
 
-	static unpack_status status_of_windows(DWORD error) {
+	unpack_status status_of_windows(DWORD error) {
 		return error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL ? unpack_status::disk_full : unpack_status::no_access;
 	}
 
@@ -218,9 +216,7 @@ namespace rt_meshtool {
 		}
 	}
 
-	// nothing: windows would not take the name as it is, or it leads somewhere else
-	static fs::path safe_path(std::string_view name) {
-		auto text = decode(name);
+	fs::path safe_path(std::wstring text) {
 		std::replace(text.begin(), text.end(), L'\\', L'/');
 		if (text.ends_with(L'/'))
 			text.pop_back();
@@ -254,7 +250,7 @@ namespace rt_meshtool {
 			name.resize(mz_zip_reader_get_filename(&archive, i, nullptr, 0));
 			mz_zip_reader_get_filename(&archive, i, name.data(), static_cast<mz_uint>(name.size()));
 			const std::string_view text(name.data(), name.empty() ? 0 : name.size() - 1);
-			auto path = text.find('\0') == text.npos ? safe_path(text) : fs::path();
+			auto path = text.find('\0') == text.npos ? safe_path(decode(text)) : fs::path();
 			if (path.empty())
 				return unpack_status::not_supported;
 
@@ -270,23 +266,42 @@ namespace rt_meshtool {
 		return total > limits.m_free_bytes && total / limits.m_ratio > archive.m_archive_size ? unpack_status::too_large : unpack_status::done;
 	}
 
-	static unpack_status write_entry(mz_zip_archive& archive, const s_entry& entry, const fs::path& folder, const std::stop_token& cancel) {
-		const auto path = folder / entry.m_path;
+	unpack_status make_place(const fs::path& archive, const fs::path& models, s_unpacked& result) {
+		const auto place = std::make_shared<c_place>(models);
+		if (!place->ready())
+			return unpack_status::no_access;
+		auto stem = archive.stem().native().substr(0, longest_stem);
+		while (!stem.empty() && (stem.back() == L'.' || stem.back() == L' '))
+			stem.pop_back();
+		result.m_folder = place->folder() / (stem.empty() || stem == lock_name ? L"mod" : stem);
+		result.m_keep = place;
+		return CreateDirectoryW(result.m_folder.c_str(), nullptr) ? unpack_status::done : status_of_windows(GetLastError());
+	}
+
+	unpack_status make_entry(const fs::path& folder, const fs::path& relative, bool is_folder, file_handle& file) {
+		const auto path = folder / relative;
 		if (path.native().size() > longest_path)
 			return unpack_status::not_supported;
 		std::error_code error;
-		fs::create_directories(entry.m_folder ? path : path.parent_path(), error);
+		fs::create_directories(is_folder ? path : path.parent_path(), error);
 		if (error)
 			return error.value() == ERROR_ALREADY_EXISTS || error.value() == ERROR_DIRECTORY ? unpack_status::damaged : status_of_windows(error.value());
-		if (entry.m_folder)
+		if (is_folder)
 			return unpack_status::done;
 
 		// new: two entries of one name would be a different mod for everybody who reads it
-		const auto file = open_file(path, GENERIC_WRITE, 0, CREATE_NEW);
+		file = open_file(path, GENERIC_WRITE, 0, CREATE_NEW);
 		if (!file) {
 			const DWORD reason = GetLastError();
 			return reason == ERROR_FILE_EXISTS || reason == ERROR_ACCESS_DENIED ? unpack_status::damaged : status_of_windows(reason);
 		}
+		return unpack_status::done;
+	}
+
+	static unpack_status write_entry(mz_zip_archive& archive, const s_entry& entry, const fs::path& folder, const std::stop_token& cancel) {
+		file_handle file(nullptr, &CloseHandle);
+		if (const auto status = make_entry(folder, entry.m_path, entry.m_folder, file); status != unpack_status::done || entry.m_folder)
+			return status;
 		s_output output{ file.get(), entry.m_bytes, 0, cancel };
 		if (mz_zip_reader_extract_to_callback(&archive, entry.m_index, write_output, &output, 0))
 			return output.m_left ? unpack_status::damaged : unpack_status::done;
@@ -300,7 +315,7 @@ namespace rt_meshtool {
 		LARGE_INTEGER size{};
 		if (!file || !GetFileSizeEx(file.get(), &size))
 			return { unpack_status::no_access };
-		if (static_cast<uint64_t>(size.QuadPart) > largest_zip)
+		if (static_cast<uint64_t>(size.QuadPart) > largest_archive)
 			return { unpack_status::too_large };
 
 		const std::unique_ptr<mz_zip_archive, void (*)(mz_zip_archive*)> archive(new mz_zip_archive{}, [](mz_zip_archive* all) {
@@ -320,22 +335,17 @@ namespace rt_meshtool {
 		if (GetDiskFreeSpaceExW(models.c_str(), &free, nullptr, nullptr) && free.QuadPart < total)
 			return { unpack_status::disk_full };
 
-		const auto place = std::make_shared<c_place>(models);
-		if (!place->ready())
-			return { unpack_status::no_access };
-		auto stem = zip.stem().native().substr(0, longest_stem);
-		while (!stem.empty() && (stem.back() == L'.' || stem.back() == L' '))
-			stem.pop_back();
-		const auto folder = place->folder() / (stem.empty() || stem == lock_name ? L"mod" : stem);
-		if (!CreateDirectoryW(folder.c_str(), nullptr))
-			return { status_of_windows(GetLastError()) };
+		s_unpacked result;
+		if (const auto status = make_place(zip, models, result); status != unpack_status::done)
+			return { status };
 		for (const auto& entry : entries) {
 			if (cancel.stop_requested())
 				return { unpack_status::cancelled };
-			if (const auto status = write_entry(*archive, entry, folder, cancel); status != unpack_status::done)
+			if (const auto status = write_entry(*archive, entry, result.m_folder, cancel); status != unpack_status::done)
 				return { status };
 		}
-		return { unpack_status::done, folder, place };
+		result.m_status = unpack_status::done;
+		return result;
 	}
 
 	s_unpacked unpack_zip(const fs::path& zip, const fs::path& models, std::stop_token cancel) {

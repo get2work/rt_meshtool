@@ -121,9 +121,17 @@ void c_text_pictures::drop_old() {
 }
 
 const s_text_picture& c_text_pictures::get(std::string_view text, const fgui::s_text_desc& desc, float room, bool wrap) {
-	const auto pixels = [this](float units) { return static_cast<int>(std::floor(static_cast<double>(units) * m_renderer.dpi_scale() + 0.5)); };
+	return get_lines(text, desc, room, wrap ? 0 : 1);
+}
+
+const s_text_picture& c_text_pictures::get_lines(std::string_view text, const fgui::s_text_desc& desc, float room, int max_lines) {
+	const float scale = m_renderer.dpi_scale();
+	const int size = static_cast<int>(std::floor(static_cast<double>(desc.m_size) * scale + 0.5));
+	const int width = (std::max)(static_cast<int>(std::floor(static_cast<double>(room) * scale)), 1);
+	// Equal pixel sizes can have different logical extents after a monitor and UI size change.
 	std::string key(text);
-	for (const int part : { pixels(desc.m_size), static_cast<int>(desc.m_weight), pixels(room), static_cast<int>(wrap) })
+	(key += '\n') += std::to_string(scale);
+	for (const int part : { size, static_cast<int>(desc.m_weight), width, max_lines })
 		(key += '\n') += std::to_string(part);
 
 	const auto known = m_entries.find(key);
@@ -135,13 +143,12 @@ const s_text_picture& c_text_pictures::get(std::string_view text, const fgui::s_
 		drop_old();
 	auto& entry = m_entries[key];
 	entry.m_frame = m_frame;
-	entry.m_picture = draw(rt_meshtool::from_utf8(text), desc, room, wrap);
+	entry.m_picture = draw(rt_meshtool::from_utf8(text), desc, static_cast<float>(size), static_cast<float>(width), max_lines);
 	return entry.m_picture;
 }
 
-s_text_picture c_text_pictures::draw(std::wstring_view text, const fgui::s_text_desc& desc, float room, bool wrap) {
+s_text_picture c_text_pictures::draw(std::wstring_view text, const fgui::s_text_desc& desc, float size, float width, int max_lines) {
 	const float scale = m_renderer.dpi_scale();
-	const float size = std::floor(desc.m_size * scale + 0.5f), width = (std::max)(std::floor(room * scale), 1.f);
 	fgui::s_text_metrics line;
 	ComPtr<IDWriteFactory2> factory;
 	ComPtr<IDWriteTextFormat> format;
@@ -151,8 +158,9 @@ s_text_picture c_text_pictures::draw(std::wstring_view text, const fgui::s_text_
 		return {};
 
 	// every line as high as FlashGUI's, whatever font the letters come from
-	format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, std::round(line.m_line_height * scale), std::round(line.m_ascent * scale));
-	format->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+	const float pitch = std::round(line.m_line_height * scale);
+	format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, pitch, std::round(line.m_ascent * scale));
+	format->SetWordWrapping(max_lines == 1 ? DWRITE_WORD_WRAPPING_NO_WRAP : DWRITE_WORD_WRAPPING_WRAP);
 	if (FAILED(factory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format.Get(), width, 16384.f, &layout)))
 		return {};
 
@@ -160,12 +168,15 @@ s_text_picture c_text_pictures::draw(std::wstring_view text, const fgui::s_text_
 	if (FAILED(layout->GetMetrics(&metrics)))
 		return {};
 	s_text_picture picture;
-	if (!wrap && metrics.widthIncludingTrailingWhitespace > width) {
+	const float limit = pitch * static_cast<float>(max_lines);
+	if (max_lines > 0 && (metrics.height > limit || metrics.widthIncludingTrailingWhitespace > width)) {
 		ComPtr<IDWriteInlineObject> dots;
 		const DWRITE_TRIMMING trimming{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
 		if (SUCCEEDED(factory->CreateEllipsisTrimmingSign(format.Get(), &dots)))
 			layout->SetTrimming(&trimming, dots.Get());
-		layout->GetMetrics(&metrics);
+		if (FAILED(layout->SetMaxHeight(limit)) || FAILED(layout->GetMetrics(&metrics)))
+			return {};
+		metrics.height = (std::min)(metrics.height, limit);
 		picture.m_cut = true;
 	}
 

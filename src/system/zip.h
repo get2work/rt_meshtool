@@ -10,6 +10,7 @@ namespace rt_meshtool {
 		done,
 		cancelled,
 		password,
+		parts,         // one of several files that make up the archive
 		damaged,       // or no zip at all
 		not_supported, // another way of packing, or names windows does not take
 		too_large,
@@ -19,7 +20,7 @@ namespace rt_meshtool {
 
 	struct s_unpacked {
 		unpack_status m_status = unpack_status::damaged;
-		std::filesystem::path m_folder; // what was in the zip, named like it
+		std::filesystem::path m_folder; // what was in the archive, named like it
 		std::shared_ptr<void> m_keep;   // the files are deleted when the last copy goes
 	};
 

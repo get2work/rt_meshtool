@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <utility>
 
 #include "core/build/new_mesh.h"
 
@@ -98,6 +99,55 @@ namespace rt_meshtool {
 			height = (std::max)(height / 2, 1u);
 		}
 		return { width, height };
+	}
+
+	std::optional<s_texture> packed_replacement(const s_packing& packing, std::span<const s_texture* const> pictures, std::span<const s_texture* const> native,
+		uint32_t shift, size_t& budget, std::stop_token cancel) {
+		auto base = packed_texture(packing, pictures, shift, cancel);
+		if (cancel.stop_requested())
+			return std::nullopt;
+		if (!base || shift || native.size() != pictures.size() || packing.m_width > largest_shared_side / 2 || packing.m_height > largest_shared_side / 2 ||
+			packing.m_width * packing.m_height > largest_shared_pixels / 4)
+			return base;
+
+		// Keep the grid and every cell address. Only the pixels per cell change, not the mesh or the shifts applied to it.
+		size_t bytes = 0;
+		for (uint32_t w = packing.m_width * 2, h = packing.m_height * 2; w || h; w /= 2, h /= 2)
+			bytes += static_cast<size_t>(bc7_size((std::max)(w, 1u), (std::max)(h, 1u)));
+		if (bytes > budget)
+			return base;
+		std::vector<const s_texture*> full(pictures.begin(), pictures.end());
+		bool improved = false;
+		size_t scaled = 0;
+		for (size_t i = 0; i < pictures.size(); ++i) {
+			if (!pictures[i])
+				continue;
+			const auto size = i < packing.m_sources.size() ? packing.m_sources[i] : s_pack_source{ packing.m_width, packing.m_height };
+			if (size.m_width > largest_shared_side / 2 || size.m_height > largest_shared_side / 2 || size.m_width * size.m_height > largest_shared_pixels / 4)
+				return base;
+			if (native[i] && native[i]->m_width == size.m_width * 2 && native[i]->m_height == size.m_height * 2 && native[i]->m_srgb == pictures[i]->m_srgb) {
+				full[i] = native[i];
+				improved = true;
+			} else {
+				scaled += size_t{ size.m_width } * size.m_height * 4;
+				if (scaled > largest_shared_pixels)
+					return base;
+			}
+		}
+		if (!improved)
+			return base;
+		s_packing dense{ packing.m_width * 2, packing.m_height * 2, packing.m_unit * 2, packing.m_sources, packing.m_cells };
+		for (auto& size : dense.m_sources) {
+			size.m_width *= 2;
+			size.m_height *= 2;
+		}
+		auto top = packed_texture(dense, full, 0, cancel);
+		if (!top || !complete_levels(*base, largest_shared_side, cancel))
+			return std::nullopt;
+		for (auto& level : base->m_levels)
+			top->m_levels.push_back(std::move(level));
+		budget -= bytes;
+		return top;
 	}
 
 	static std::string list_text(const std::vector<std::string>& names) {

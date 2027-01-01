@@ -18,6 +18,7 @@ std::filesystem::path browse_mod_file(HWND owner, bool silver_palace);
 std::vector<std::filesystem::path> dropped_paths(HDROP drop); // and frees drop
 
 bool copy_text(HWND owner, std::string_view text);
+void open_folder(HWND owner, const std::filesystem::path& folder); // in the explorer
 
 /*
 * @brief Then windows keeps everything that the explorer drags away from this window.

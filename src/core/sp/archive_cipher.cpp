@@ -6,6 +6,7 @@
 #include <array>
 #include <bcrypt.h>
 #include <memory>
+#include <mutex>
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -26,18 +27,39 @@ namespace rt_meshtool::sp {
 		}
 	};
 
-	static std::filesystem::path key_file() {
+	namespace {
+		std::mutex usual_guard;
+		std::wstring usual_file;
+	}
+
+	void use_key_file(const std::filesystem::path& file) {
+		const std::scoped_lock lock(usual_guard);
+		usual_file = file.native();
+	}
+
+	static std::wstring key_setting() {
 		constexpr auto variable = L"RT_MESHTOOL_SP_KEYS";
 		const DWORD size = GetEnvironmentVariableW(variable, nullptr, 0);
-		if (size < 2 || size > 32768)
-			key_error("an encrypted archive needs a local key file set in RT_MESHTOOL_SP_KEYS");
+		if (size < 2) {
+			const std::scoped_lock lock(usual_guard);
+			if (usual_file.empty() || GetFileAttributesW(usual_file.c_str()) == INVALID_FILE_ATTRIBUTES)
+				key_error("an encrypted archive needs your own key file, archive_keys.txt in the rt_sp folder. See the README");
+			return usual_file;
+		}
+		if (size > 32768)
+			key_error("RT_MESHTOOL_SP_KEYS is too long");
 		std::wstring value(size, L'\0');
 		if (GetEnvironmentVariableW(variable, value.data(), size) != size - 1)
 			key_error("cannot read RT_MESHTOOL_SP_KEYS");
 		value.pop_back();
+		return value;
+	}
+
+	static std::filesystem::path key_file() {
+		const auto value = key_setting();
 		const std::filesystem::path path(value);
 		if (!path.is_absolute() || value[1] != L':' || value.find(L':', 2) != value.npos)
-			key_error("RT_MESHTOOL_SP_KEYS needs an absolute local drive path");
+			key_error("the archive key file needs an absolute local drive path");
 		const auto root = path.root_path();
 		const auto drive = GetDriveTypeW(root.c_str());
 		if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE && drive != DRIVE_RAMDISK)

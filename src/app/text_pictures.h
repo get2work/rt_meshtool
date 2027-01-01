@@ -42,13 +42,16 @@ public:
 	*/
 	const s_text_picture& get(std::string_view text, const fgui::s_text_desc& desc, float room, bool wrap);
 
+	// zero allows any number of lines; positive limits trim the last line with an ellipsis
+	const s_text_picture& get_lines(std::string_view text, const fgui::s_text_desc& desc, float room, int max_lines);
+
 private:
 	struct s_entry {
 		s_text_picture m_picture;
 		uint32_t m_frame = 0;
 	};
 
-	s_text_picture draw(std::wstring_view text, const fgui::s_text_desc& desc, float room, bool wrap);
+	s_text_picture draw(std::wstring_view text, const fgui::s_text_desc& desc, float size, float width, int max_lines);
 	void drop_old();
 
 	fgui::c_renderer& m_renderer;

@@ -5,3 +5,4 @@
 #define resource_licence 101
 #define resource_credits 102
 #define resource_icon 103
+#define resource_brand 104

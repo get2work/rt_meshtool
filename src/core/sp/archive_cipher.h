@@ -5,13 +5,19 @@
 #include "core/unity/bytes.h"
 
 namespace rt_meshtool::sp {
+	/*
+	* @param file - absolute, used while RT_MESHTOOL_SP_KEYS is not set. Empty: none. It does not have to exist.
+	* @brief For somebody who sets no environment variables. For all threads, from the next archive on. Same format and checks as the other.
+	*/
+	void use_key_file(const std::filesystem::path& file);
+
 	class c_archive_cipher {
 	public:
 		/*
 		* @param archive - only the filename is used for a zero guid, never opened.
 		* @param guid - the 16 bytes in archive order.
-		* @brief Opens a key supplied through RT_MESHTOOL_SP_KEYS or throws c_data_error.
-		* Set it to the absolute local path of a UTF-8 file (up to 1 MiB), one GUID|KEY or filename|GUID|KEY per line.
+		* @brief Opens a key supplied through RT_MESHTOOL_SP_KEYS, else through use_key_file, or throws c_data_error.
+		* Set the variable to the absolute local path of a UTF-8 file (up to 1 MiB), one GUID|KEY or filename|GUID|KEY per line.
 		* KEY: 64 hex digits, optional 0x prefix. GUID: 32 raw hex digits in archive order, or UE FGuid
 		* AAAAAAAA-BBBB-BBBB-CCCC-CCCCDDDDDDDD or AAAAAAAA-BBBBBBBB-CCCCCCCC-DDDDDDDD (four little-endian words).
 		* Only matching GUIDs qualify. Nonzero GUIDs ignore filenames. For zero, prefer a case-insensitive

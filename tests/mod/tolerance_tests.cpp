@@ -148,6 +148,22 @@ TEST(texture_same) {
 	CHECK(!is_same_texture(files[0], std::span(files[0]).first(200), true) && !is_same_texture({}, {}, true));
 }
 
+TEST(texture_same_native_bc7) {
+	for (const bool srgb : { true, false }) {
+		const auto a = made::dds(768, 4, srgb ? 99 : 98, made::bytes(6160, 7), 10);
+		auto b = a;
+		CHECK(is_same_texture(a, b, srgb));
+		b[148 + bc7_size(768, 4)] ^= 1; // first byte of mip 1
+		const auto x = read_native_bc7(a, srgb), y = read_native_bc7(b, srgb);
+		CHECK(x && y && x->m_levels.front() == y->m_levels.front() && x->m_levels != y->m_levels);
+		CHECK(!is_same_texture(a, b, srgb) && is_same_texture(a, b, srgb, true));
+		CHECK(is_same_texture(a, b, !srgb)); // colour conversion uses only the top
+		b.pop_back();
+		CHECK(!is_same_texture(a, b, srgb) && !is_same_texture(b, a, srgb));
+		CHECK(is_same_texture(std::span(a).first(b.size()), b, srgb)); // both fall back to scaling
+	}
+}
+
 TEST(texture_scaled) {
 	s_problem problem;
 	const auto scales = [&](uint32_t width, uint32_t height, uint32_t want_width, uint32_t want_height, uint32_t most = 0) {
@@ -186,6 +202,137 @@ TEST(texture_other_space) {
 	const auto other = read_dds(bc7_file(16, 16, false, { 55, 55, 55, 255 }), "made.dds", true, problem);
 	CHECK(other && other->m_space_changed && std::abs(decode_bc7(other->m_levels[0], 16, 16).m_pixels[0][0] - srgb_curve().to_byte(55 / 255.)) <= 1);
 	CHECK(!read_dds(bc7_file(16, 16, true), "made.dds", true, problem)->m_space_changed);
+}
+
+TEST(texture_preview_bc_chain) {
+	CHECK(!valid_bc_chain({}));
+	for (uint32_t format : { 1u, 2u, 3u, 4u, 5u, 7u }) {
+		// 12 x 4, 6 x 2, 3 x 1, 1 x 1: 3 + 2 + 1 + 1 blocks
+		const size_t bytes = format == 1 || format == 4 ? 8 : 16;
+		s_bc_chain chain{ format, 12, 4, made::bytes(7 * bytes, format) };
+		CHECK(valid_bc_chain(chain));
+		chain.m_blocks.pop_back();
+		CHECK(!valid_bc_chain(chain));
+		chain.m_blocks.resize(7 * bytes + 1);
+		CHECK(!valid_bc_chain(chain));
+	}
+	for (uint32_t format : { 0u, 6u, 8u, 98u, ~0u })
+		CHECK(!valid_bc_chain({ format, 4, 4, made::bytes(48, 1) }));
+	CHECK(!valid_bc_chain({ 1, 4, 4, made::bytes(48, 1) }));
+	CHECK(!valid_bc_chain({ 7, 4, 6, made::bytes(64, 1) }));
+	CHECK(valid_bc_chain({ 7, 512, 4, made::bytes(257 * 16, 1) }));
+	CHECK(!valid_bc_chain({ 7, 516, 4, made::bytes(260 * 16, 1) }));
+}
+
+TEST(texture_preview_bc_dds) {
+	struct s_case { uint32_t m_dxgi, m_format; };
+	for (const auto& [dxgi, format] : { s_case{ 71, 1 }, s_case{ 74, 2 }, s_case{ 77, 3 }, s_case{ 98, 7 } }) {
+		const auto blocks = made::bytes(format == 1 ? 40 : 80, dxgi);
+		const auto file = made::dds(8, 4, dxgi, blocks, 4);
+		const auto picture = read_dds_picture(file, false, 8);
+		CHECK(picture && picture->m_bc && valid_bc_chain(*picture->m_bc));
+		if (!picture || !picture->m_bc)
+			continue;
+		CHECK(picture->m_bc->m_format == format && picture->m_bc->m_width == 8 && picture->m_bc->m_height == 4 && picture->m_bc->m_blocks == blocks);
+		const auto top = read_dds_picture(made::dds(8, 4, dxgi, blocks), false, 8);
+		CHECK(top && !top->m_bc && top->m_pixels == picture->m_pixels);
+		const auto changed = read_dds_picture(file, true, 8);
+		CHECK(changed && !changed->m_bc);
+		CHECK(!halved(*picture, false).m_bc && !resized(*picture, 4, 4, false).m_bc);
+		CHECK(!read_dds_picture(std::span(file).first(file.size() - 1), false, 8));
+	}
+	const auto blocks = made::bytes(13 * 16, 2);
+	const auto file = made::dds(16, 8, 99, blocks, 5);
+	const auto original = read_dds_picture(file, true, 16), half = read_dds_picture(file, true, 8);
+	CHECK(original && original->m_bc && original->m_bc->m_blocks == blocks);
+	CHECK(original && half && !half->m_bc && half->m_pixels == halved(*original, true).m_pixels);
+	const auto partial = read_dds_picture(made::dds(16, 8, 99, blocks, 4), true, 16);
+	CHECK(partial && !partial->m_bc);
+	const auto plain = read_dds_picture(made::dds(8, 4, 28, made::bytes(172, 3), 4), false, 8);
+	CHECK(plain && !plain->m_bc);
+}
+
+TEST(texture_native_bc7_dds) {
+	const auto check_chain = [](uint32_t width, size_t file_size, const std::array<size_t, 13>& sizes) {
+		auto file = made::dds(width, 2048, 99, {}, 13);
+		file.reserve(file_size + 1);
+		for (size_t i = 0; i < sizes.size(); ++i)
+			file.resize(file.size() + sizes[i], static_cast<uint8_t>(0x41 + 2 * i));
+		CHECK(file.size() == file_size);
+		const size_t bytes = file_size - 148;
+		s_problem problem;
+		const auto legacy = read_dds(file, "made.dds", true, problem, true);
+		CHECK(legacy && legacy->m_width == 4096 && legacy->m_file_width == width && legacy->m_height == 2048);
+		{
+			const auto detail = read_dds_detail(file, bytes);
+			CHECK(detail && valid_preview_detail(*detail) && !valid_bc_chain(*detail));
+			CHECK(detail && detail->m_width == width && detail->m_height == 2048 && detail->m_format == 7);
+			CHECK(detail && std::ranges::equal(detail->m_blocks, std::span(file).subspan(148)));
+		}
+		{
+			const auto texture = read_native_bc7(file, true);
+			CHECK(texture && texture->m_srgb && !texture->m_space_changed && texture->m_width == width && texture->m_height == 2048);
+			CHECK(texture && texture->m_file_width == width && texture->m_file_height == 2048 && texture->m_levels.size() == sizes.size());
+			size_t at = 148;
+			if (texture && texture->m_levels.size() == sizes.size())
+				for (size_t i = 0; i < sizes.size(); ++i) {
+					CHECK(std::ranges::equal(texture->m_levels[i], std::span(file).subspan(at, sizes[i])));
+					at += sizes[i];
+				}
+		}
+		CHECK(!read_native_bc7(file, false));
+		const auto next = read_dds_detail(file, bytes - 1);
+		CHECK(next && next->m_width == width / 2 && next->m_height == 1024 && std::ranges::equal(next->m_blocks, std::span(file).subspan(148 + sizes[0])));
+		CHECK(!read_dds_detail(file, 0));
+		file[28] = 12;
+		CHECK(!read_dds_detail(file, bytes) && !read_native_bc7(file, true));
+		file[28] = 13;
+		file.push_back(0);
+		CHECK(!read_dds_detail(file, bytes + 1) && !read_native_bc7(file, true));
+		file.resize(file_size - 1);
+		CHECK(!read_dds_detail(file, bytes - 1) && !read_native_bc7(file, true));
+	};
+	check_chain(6144, 16777412, { 12582912, 3145728, 786432, 196608, 49152, 12288, 3072, 768, 192, 48, 32, 16, 16 });
+	check_chain(4096, 11184996, { 8388608, 2097152, 524288, 131072, 32768, 8192, 2048, 512, 128, 32, 16, 16, 16 });
+
+	auto single = made::dds(1024, 1024, 99, {});
+	single.resize(1048724, 0x40);
+	CHECK(!read_dds_detail(single, single.size()) && !read_native_bc7(single, true));
+	const auto picture = read_dds_picture(single, true, 512);
+	CHECK(picture && !picture->m_detail && !picture->m_bc && picture->m_pixels.size() == 512 * 512);
+}
+
+TEST(texture_preview_detail_formats) {
+	struct s_case { uint32_t m_dxgi, m_format; };
+	for (const auto& [dxgi, format] : { s_case{ 72, 1 }, s_case{ 75, 2 }, s_case{ 78, 3 }, s_case{ 99, 7 } }) {
+		const auto blocks = made::bytes(format == 1 ? 4104 : 8208, dxgi);
+		auto file = made::dds(1024, 4, dxgi, blocks, 11);
+		const auto detail = read_dds_detail(file, blocks.size());
+		CHECK(detail && valid_preview_detail(*detail) && detail->m_format == format && detail->m_blocks == blocks);
+		CHECK(!read_dds_detail(file, blocks.size() - 1)); // the next mip is only 512 wide
+		CHECK(read_native_bc7(file, true).has_value() == (format == 7));
+		--file[128]; // corresponding linear DXGI format
+		CHECK(!read_dds_detail(file, blocks.size()) && !read_native_bc7(file, true));
+		CHECK(read_native_bc7(file, false).has_value() == (format == 7));
+	}
+	CHECK(!valid_preview_detail({}));
+	for (uint32_t format : { 0u, 4u, 5u, 6u, 8u, 99u })
+		CHECK(!valid_preview_detail({ format, 1024, 4, made::bytes(format == 4 ? 4104 : 8208, 1) }));
+	CHECK(!valid_preview_detail({ 7, 1024, 6, made::bytes(12304, 1) }));
+	CHECK(!valid_preview_detail({ 7, 1024, 4, made::bytes(8207, 1) }));
+	CHECK(!valid_preview_detail({ 7, 1024, 4, made::bytes(8209, 1) }));
+}
+
+TEST(texture_preview_detail_limits) {
+	const auto over_limit = [](uint32_t width, uint32_t height, uint32_t levels, size_t bytes, size_t tail) {
+		auto file = made::dds(width, height, 99, {}, levels);
+		file.resize(148 + bytes, 0x40);
+		CHECK(!read_native_bc7(file, true)); // conversion must not silently drop the top
+		const auto detail = read_dds_detail(file, bytes);
+		CHECK(detail && valid_preview_detail(*detail) && detail->m_width == width / 2 && detail->m_height == height / 2 && detail->m_blocks.size() == tail);
+	};
+	over_limit(16384, 8, 15, 196624, 65552);
+	over_limit(8192, 3072, 14, 33554512, 8388688); // 80 bytes over 32 MiB
 }
 
 TEST(texture_resized) {

@@ -155,7 +155,8 @@ static void test_silver_palace(const fs::path& work) {
 	fs::create_directories(scripts / "rt_sp");
 	CHECK(find_scripts_folder(scripts / "rt_sp") == scripts);
 	CHECK(models_folder(scripts, game_id::genshin) == scripts / "rt_genshin" / "models");
-	CHECK(models_folder(scripts, game_id::silver_palace) == scripts / "rt_sp" / "models");
+	CHECK(models_folder(scripts, game_id::silver_palace) == scripts / "rt_sp" / "assets" / "models");
+	CHECK(earlier_models_folder(scripts) == scripts / "rt_sp" / "models");
 	CHECK(models_folder(scripts) == scripts / "rt_genshin" / "models");
 }
 
@@ -245,12 +246,13 @@ TEST(title_paths) {
 	CHECK(!fs::exists(models));
 	CHECK(!is_sp_output(title, game) && !is_sp_output(gi, game));
 	CHECK(!is_sp_output(title / "models-old", game));
-	CHECK(!is_sp_output("rt_sp/models", game));
+	CHECK(!is_sp_output(title / "models", game) && !is_sp_output(title / "assets", game) && !is_sp_output(title / "assets" / "icons", game));
+	CHECK(!is_sp_output("rt_sp/assets/models", game));
 	CHECK(!is_sp_output(models / "missing" / ".." / "out", game));
 	CHECK(!is_sp_output(models / ".. " / "out", game));
 	CHECK(!is_sp_output(models / "hero:stream", game));
 	CHECK(!is_sp_output(models / "missing" / "NUL.txt", game));
-	CHECK(!is_sp_output(LR"(\\nobody.invalid\share\rt_sp\models)", game));
+	CHECK(!is_sp_output(LR"(\\nobody.invalid\share\rt_sp\assets\models)", game));
 	CHECK(!is_sp_output(LR"(\\?\)" + models.native(), game));
 	CHECK(!is_sp_output(LR"(\\.\)" + models.native(), game));
 	CHECK(!is_sp_output(models, scripts) && !is_sp_output(models, models));
@@ -261,15 +263,21 @@ TEST(title_paths) {
 	const auto opened = open_scripts_folder(title, sp);
 	CHECK(opened.m_state == folder_state::good && opened.m_path == scripts);
 	CHECK(fs::is_directory(models) && fs::is_empty(models) && !fs::exists(gi));
+	for (const auto& picked : { title / "assets", models }) { // also one that was chosen too deep
+		const auto deep = open_scripts_folder(picked, sp);
+		CHECK(deep.m_state == folder_state::good && deep.m_path == scripts);
+	}
+	CHECK(!fs::exists(models / "rt_sp") && !fs::exists(title / "models"));
 	std::ofstream(models / "file") << "not a directory";
 	CHECK(!is_sp_output(models / "file", game) && !is_sp_output(models / "file" / "below", game));
-	CHECK(!is_sp_output(models / "new", scripts / "RT_SP" / "MODELS"));
+	CHECK(!is_sp_output(models / "new", scripts / "RT_SP" / "ASSETS" / "MODELS"));
 	CHECK(open_scripts_folder(scripts).m_state == folder_state::good && fs::is_directory(gi));
 
-	const auto linked = scripts / "link", second = scripts / "second";
-	fs::create_directories(second / "rt_sp");
+	const auto linked = scripts / "link", second = scripts / "second", third = scripts / "third";
+	fs::create_directories(models_folder(second, sp).parent_path());
+	fs::create_directories(third / "rt_sp");
 	fs::create_directory(linked);
-	for (const auto& junction : { linked / "rt_sp", models_folder(second, sp), models / "redirect", fs::absolute(work) / "alias" }) {
+	for (const auto& junction : { linked / "rt_sp", third / "rt_sp" / "assets", models_folder(second, sp), models / "redirect", fs::absolute(work) / "alias" }) {
 		const auto destination = junction.filename() == "alias" ? scripts : gi;
 		const auto command = L"mklink /J \"" + junction.native() + L"\" \"" + destination.native() + L"\" >nul";
 		if (_wsystem(command.c_str()) != 0) {
@@ -278,6 +286,9 @@ TEST(title_paths) {
 		}
 		if (junction.filename() == "rt_sp") {
 			CHECK(open_scripts_folder(linked, sp).m_state != folder_state::good);
+			CHECK(!is_sp_output(junction / "assets" / "models", game) && !fs::exists(gi / "assets"));
+		} else if (junction.filename() == "assets") {
+			CHECK(open_scripts_folder(third, sp).m_state != folder_state::good);
 			CHECK(!is_sp_output(junction / "models", game) && !fs::exists(gi / "models"));
 		} else if (junction.filename() == "models") {
 			CHECK(open_scripts_folder(second, sp).m_state != folder_state::good);

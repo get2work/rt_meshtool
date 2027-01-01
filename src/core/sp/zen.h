@@ -4,6 +4,45 @@
 #include "core/unity/bytes.h"
 
 namespace rt_meshtool::sp {
+	// the tables of a package as they lie in the file, shared by the reader and the writer
+	struct s_mapped_name {
+		uint32_t m_index;
+		uint32_t m_number; // 0: none, else the name goes on with _ and one less
+
+		bool operator==(const s_mapped_name&) const = default;
+	};
+
+	struct s_zen_summary {
+		uint32_t m_versioned;
+		uint32_t m_header;
+		s_mapped_name m_name;
+		uint32_t m_flags;
+		uint32_t m_cooked_header;
+		uint32_t m_hashes;
+		uint32_t m_imports;
+		uint32_t m_exports;
+		uint32_t m_commands;
+		uint32_t m_dependencies;
+		uint32_t m_entries;
+		uint32_t m_packages;
+	};
+	static_assert(sizeof(s_zen_summary) == 52);
+
+	struct s_zen_export {
+		uint64_t m_offset;
+		uint64_t m_size;
+		s_mapped_name m_name;
+		uint64_t m_outer;
+		uint64_t m_class;
+		uint64_t m_super;
+		uint64_t m_template;
+		uint64_t m_hash;
+		uint32_t m_flags;
+		uint8_t m_filter;
+		uint8_t m_padding[3];
+	};
+	static_assert(sizeof(s_zen_export) == 72);
+
 	struct s_zen_package {
 		std::string m_package;
 		std::vector<std::string> m_exports;

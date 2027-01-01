@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <span>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace rt_meshtool {
 	static constexpr size_t materials_offset = 80; // in the object of a renderer
@@ -34,6 +34,7 @@ namespace rt_meshtool {
 		struct s_node {
 			int64_t m_object = 0;
 			int64_t m_parent = 0;
+			bool m_local = true;
 		};
 		struct s_part {
 			std::string m_name;
@@ -56,12 +57,15 @@ namespace rt_meshtool {
 
 	static s_node read_node(byte_view object) {
 		c_reader reader(object);
-		s_node node{ read_reference(reader).m_id };
+		const auto owner = read_reference(reader);
+		s_node node{ owner.m_id };
 		reader.skip(10 * sizeof(float)); // rotation, position, scale
 		const size_t children = reader.read<uint32_t>();
 		require_data(children <= reader.left() / reference_size, "an object has more children than fit into it");
 		reader.skip(reference_size * children);
-		node.m_parent = read_reference(reader).m_id;
+		const auto parent = read_reference(reader);
+		node.m_parent = parent.m_id;
+		node.m_local = !owner.m_file && !parent.m_file;
 		return node;
 	}
 
@@ -78,18 +82,103 @@ namespace rt_meshtool {
 		return result;
 	}
 
+	using arm_chain = std::array<int64_t, 6>; // upper arms, forearms and hands, left then right
+
+	static s_arm_rig arm_rig(std::span<const int64_t> bones, const std::unordered_map<int64_t, s_node>& nodes,
+		const std::unordered_map<int64_t, s_part>& parts, const arm_chain& body) {
+		if (bones.empty() || bones.size() >= most_bones || (bones.size() < 6 && !body[0]))
+			return {};
+		constexpr std::string_view joints[]{ "lupperarm", "rupperarm", "lforearm", "rforearm", "lhand", "rhand" };
+		std::array<uint16_t, 6> indices{};
+		const auto missing = static_cast<uint16_t>(bones.size());
+		indices.fill(missing);
+		for (size_t i = 0; i < bones.size(); ++i) {
+			const auto part = parts.find(nodes.at(bones[i]).m_object);
+			if (!bones[i] || part == parts.end())
+				return {};
+			if (part->second.m_name.size() > 128)
+				continue;
+			std::string name;
+			for (const char c : part->second.m_name)
+				if (c != ' ' && c != '_')
+					name += c >= 'A' && c <= 'Z' ? static_cast<char>(c + 'a' - 'A') : c;
+			std::string_view joint(name);
+			if (joint.starts_with("bip001"))
+				joint.remove_prefix(6);
+			else if (joint.starts_with("bip01"))
+				joint.remove_prefix(5);
+			for (size_t j = 0; j < indices.size(); ++j) {
+				if (joint != joints[j])
+					continue;
+				if (indices[j] != missing)
+					return {};
+				indices[j] = static_cast<uint16_t>(i);
+			}
+		}
+		const bool partial = std::ranges::find(indices, missing) != indices.end();
+		if (partial) {
+			if (!body[0])
+				return {};
+			for (size_t j = 0; j < indices.size(); ++j)
+				if (indices[j] != missing && bones[indices[j]] != body[j])
+					return {};
+		}
+		s_arm_rig rig{ { indices[0], indices[1] }, { indices[2], indices[3] }, { indices[4], indices[5] }, {}, partial };
+		rig.m_sides.resize(bones.size());
+		// helpers need not be in the skin's bone list. follow the actual transforms, not the order of the list
+		int64_t root = 0;
+		for (size_t i = 0; i < bones.size(); ++i) {
+			auto& side = rig.m_sides[i];
+			int64_t id = bones[i], last = 0;
+			bool through_elbow = false;
+			for (size_t depth = 0; id; ++depth) {
+				const auto node = nodes.find(id);
+				if (depth >= 128 || node == nodes.end() || !node->second.m_local)
+					return {};
+				for (size_t arm = 0; arm < 2; ++arm) {
+					if (i == rig.m_wrists[arm] && id == (partial ? body[arm + 2] : bones[rig.m_elbows[arm]]))
+						through_elbow = true;
+					if (id == (partial ? body[arm] : bones[rig.m_shoulders[arm]])) {
+						if (side)
+							return {};
+						side = static_cast<uint8_t>(arm + 1);
+					}
+				}
+				last = id;
+				id = node->second.m_parent;
+			}
+			for (size_t arm = 0; arm < 2; ++arm) {
+				if (i == rig.m_wrists[arm] && !through_elbow)
+					return {};
+				if ((i == rig.m_elbows[arm] || i == rig.m_wrists[arm]) && side != arm + 1)
+					return {};
+			}
+			if (side) {
+				if (root && root != last)
+					return {};
+				root = last;
+			}
+		}
+		if (!root)
+			return {};
+		return rig;
+	}
+
 	// the list of bones is behind fields of changing length: it is the first count that is followed by that many transforms of this file
-	static std::optional<s_reference> find_mesh(byte_view object, size_t after, const std::unordered_set<int64_t>& transforms) {
+	static std::optional<s_reference> find_mesh(byte_view object, size_t after, const std::unordered_map<int64_t, s_node>& nodes, std::vector<int64_t>& order) {
 		for (size_t at = after; at + reference_size + sizeof(uint32_t) <= object.size(); at += 4) {
 			const auto count = c_reader(object, at).read<uint32_t>();
 			if (!count || count >= most_bones || count > (object.size() - at - 4) / reference_size)
 				continue;
 			c_reader bones(object, at + 4);
-			uint32_t good = 0;
-			for (; good < count; ++good)
-				if (const auto bone = read_reference(bones); bone.m_file || !transforms.contains(bone.m_id))
+			order.clear();
+			while (order.size() < count) {
+				const auto bone = read_reference(bones);
+				if (bone.m_file || !nodes.contains(bone.m_id))
 					break;
-			if (good == count)
+				order.push_back(bone.m_id);
+			}
+			if (order.size() == count)
 				return reference_at(object, at - reference_size);
 		}
 		return std::nullopt;
@@ -105,32 +194,28 @@ namespace rt_meshtool {
 		return found == m_renderers.end() ? nullptr : &*found;
 	}
 
-	s_prefab read_prefab(const c_game& game, uint32_t bundle) {
-		const auto content = game.load(bundle);
-		require_data(!content.m_files.empty(), "a bundle without a file");
-		s_prefab prefab;
-		prefab.m_bundle = bundle;
-		prefab.m_file = parse_serialized_file(content.m_files[0].m_data);
-
+	std::vector<s_renderer> read_renderers(const s_serialized_file& file) {
+		std::vector<s_renderer> renderers;
+		std::vector<std::vector<int64_t>> palettes;
 		std::unordered_map<int64_t, s_part> parts;
 		std::unordered_map<int64_t, s_node> nodes;
 		std::unordered_map<int64_t, int64_t> node_of;
-		std::unordered_set<int64_t> transforms;
-		bool draws = false;
-		for (const auto& object : prefab.m_file.m_objects) {
-			const int32_t kind = prefab.m_file.class_of(object);
-			if (kind == class_id::game_object)
-				parts.emplace(object.m_id, read_part(object.m_data));
+		bool draws = false, unique = true;
+		for (const auto& object : file.m_objects) {
+			const int32_t kind = file.class_of(object);
+			if (kind == class_id::game_object && !parts.emplace(object.m_id, read_part(object.m_data)).second)
+				unique = false;
 			if (kind == class_id::transform) {
 				const auto node = read_node(object.m_data);
-				transforms.insert(object.m_id);
-				nodes.emplace(object.m_id, node);
-				node_of.emplace(node.m_object, object.m_id);
+				if (!nodes.emplace(object.m_id, node).second)
+					unique = false;
+				if (!node_of.emplace(node.m_object, object.m_id).second)
+					unique = false;
 			}
 			draws |= kind == class_id::skinned_renderer;
 		}
 		if (!draws)
-			return prefab;
+			return renderers;
 
 		// an object is only seen when everything it hangs on is switched on too
 		const auto shown = [&](int64_t object) {
@@ -146,25 +231,60 @@ namespace rt_meshtool {
 			}
 			return false;
 		};
-		for (const auto& object : prefab.m_file.m_objects) {
-			if (prefab.m_file.class_of(object) != class_id::skinned_renderer)
+		for (const auto& object : file.m_objects) {
+			if (file.class_of(object) != class_id::skinned_renderer)
 				continue;
-			const int64_t owner = reference_at(object.m_data, 0).m_id;
-			const auto part = parts.find(owner);
+			const auto owner = reference_at(object.m_data, 0);
+			const auto part = parts.find(owner.m_id);
 			c_reader reader(object.m_data, materials_offset);
 			const auto count = reader.read<uint32_t>();
-			if (part == parts.end() || count > most_materials || prefab.find(part->second.m_name))
+			if (part == parts.end() || count > most_materials || std::ranges::find(renderers, part->second.m_name, &s_renderer::m_name) != renderers.end())
 				continue;
 			s_renderer renderer;
 			renderer.m_name = part->second.m_name;
-			renderer.m_shown = shown(owner);
+			renderer.m_shown = shown(owner.m_id);
 			for (uint32_t i = 0; i < count; ++i)
 				renderer.m_materials.push_back(read_reference(reader));
-			if (const auto mesh = find_mesh(object.m_data, reader.position(), transforms)) {
+			std::vector<int64_t> bones;
+			if (const auto mesh = find_mesh(object.m_data, reader.position(), nodes, bones)) {
+				if (owner.m_file)
+					bones.clear();
+				palettes.push_back(std::move(bones));
 				renderer.m_mesh = *mesh;
-				prefab.m_renderers.push_back(std::move(renderer));
+				renderers.push_back(std::move(renderer));
 			}
 		}
+		if (!unique)
+			return renderers;
+
+		// a garment can precede Body and have only a twist bone from one arm in its own palette
+		arm_chain chain{};
+		const auto body = std::ranges::find(renderers, "Body", &s_renderer::m_name);
+		if (body != renderers.end()) {
+			const auto& bones = palettes[static_cast<size_t>(body - renderers.begin())];
+			auto& rig = body->m_arm_rig;
+			rig = arm_rig(bones, nodes, parts, {});
+			if (!rig.m_sides.empty())
+				for (size_t i = 0; i < 2; ++i) {
+					chain[i] = bones[rig.m_shoulders[i]];
+					chain[i + 2] = bones[rig.m_elbows[i]];
+					chain[i + 4] = bones[rig.m_wrists[i]];
+				}
+		}
+		for (size_t i = 0; i < renderers.size(); ++i)
+			if (renderers[i].m_name != "Body")
+				renderers[i].m_arm_rig = arm_rig(palettes[i], nodes, parts, chain);
+		return renderers;
+	}
+
+	s_prefab read_prefab(const c_game& game, uint32_t bundle) {
+		const auto content = game.load(bundle);
+		require_data(!content.m_files.empty(), "a bundle without a file");
+		s_prefab prefab;
+		prefab.m_bundle = bundle;
+		prefab.m_file = parse_serialized_file(content.m_files[0].m_data);
+
+		prefab.m_renderers = read_renderers(prefab.m_file);
 		prefab.m_externals = find_externals(game, prefab.m_file, bundle);
 		return prefab;
 	}

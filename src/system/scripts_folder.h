@@ -6,7 +6,7 @@
 
 #include "core/convert.h"
 
-// the program writes only below the scripts folder, temporary files too: no settings folder, no registry
+// models and temporary files stay below the scripts folder; Silver Palace installations use Saved/Paks
 namespace rt_meshtool {
 	/*
 	* @param start - an absolute folder.
@@ -47,7 +47,8 @@ namespace rt_meshtool {
 	};
 
 	std::filesystem::path models_folder(const std::filesystem::path& scripts); // <scripts>\rt_genshin\models
-	std::filesystem::path models_folder(const std::filesystem::path& scripts, game_id id); // routes by title; default stays Genshin
+	std::filesystem::path models_folder(const std::filesystem::path& scripts, game_id id); // Silver Palace: <scripts>\rt_sp\assets\models
+	std::filesystem::path earlier_models_folder(const std::filesystem::path& scripts); // of Silver Palace, where unreleased versions put them
 
 	/*
 	* @param chosen - the scripts folder or anything in it.
@@ -57,7 +58,7 @@ namespace rt_meshtool {
 
 	/*
 	* @param game - the install folder, or empty when none is known.
-	* @brief Accepts a local, absolute directory at or under rt_sp\models, without redirects or overlap with the game.
+	* @brief Accepts a local, absolute directory at or under rt_sp\assets\models, without redirects or overlap with the game.
 	* Only rt_sp and its parents must already exist.
 	*/
 	bool is_sp_output(const std::filesystem::path& path, const std::filesystem::path& game);

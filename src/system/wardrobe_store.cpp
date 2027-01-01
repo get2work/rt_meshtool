@@ -6,6 +6,7 @@
 #include <memory>
 #include <set>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "core/build/guard.h"
@@ -53,6 +54,16 @@ namespace rt_meshtool {
 			ReleaseMutex(m_mutex);
 			CloseHandle(m_mutex);
 		}
+	}
+
+	bool wait_for_lock(std::optional<c_library_lock>& lock, const fs::path& models, std::chrono::milliseconds patience, std::stop_token cancel) {
+		const auto last = std::chrono::steady_clock::now() + patience;
+		while (!lock.emplace(models)) {
+			if (cancel.stop_requested() || std::chrono::steady_clock::now() >= last)
+				return false;
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		return true;
 	}
 
 	namespace {

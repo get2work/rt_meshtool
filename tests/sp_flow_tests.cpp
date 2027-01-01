@@ -13,6 +13,8 @@
 #include "session/session.h"
 #include "sp_fixtures.h"
 #include "system/files.h"
+#include "system/scripts_folder.h"
+#include "system/sp_package.h"
 
 using namespace rt_meshtool;
 namespace fs = std::filesystem;
@@ -68,11 +70,13 @@ namespace {
 TEST(sp_flow_zip_preview) {
 	const auto root = fs::absolute(work);
 	const auto game = root / "sp", scripts = root / "scripts";
-	const auto models = scripts / "rt_sp" / "models";
+	const auto models = models_folder(scripts, game_id::silver_palace);
 	const auto zip = root / "Triangle.zip";
 	sp_fixture::game(game);
 	fs::create_directories(models);
 	model_zip(zip);
+	if (const auto installed = read_game(game))
+		remember_game(scripts, *installed); // what the session writes too
 
 	const auto gi = root / "gi", gi_scripts = root / "other";
 	const auto live = gi_scripts / "rt_genshin" / "models" / "_live";
@@ -86,7 +90,7 @@ TEST(sp_flow_zip_preview) {
 	const auto before = contents(root);
 
 	s_converter converter{ inspect, convert, unpack_zip, open_preview, {}, rebuild_library };
-	converter.m_sp = { sp::inspect, nullptr, unpack_zip, sp::open_preview, {}, nullptr };
+	converter.m_sp = { sp::inspect, sp::convert, unpack_zip, sp::open_preview, {}, sp::package_library };
 	c_session session(converter, gi_scripts);
 	const auto& status = session.status();
 	session.choose_game(gi);
@@ -123,7 +127,7 @@ TEST(sp_flow_zip_preview) {
 	if (temporary.parent_path() != models)
 		return;
 	const auto callbacks = converter.for_game(selected.m_id);
-	CHECK(callbacks.m_open_preview == sp::open_preview && !callbacks.m_convert && !callbacks.m_library);
+	CHECK(callbacks.m_open_preview == sp::open_preview && callbacks.ready());
 	if (callbacks.m_open_preview != sp::open_preview)
 		return;
 	const auto inputs = contents(extracted);
@@ -139,7 +143,7 @@ TEST(sp_flow_zip_preview) {
 		visible += picture.m_rgba[i] != 0;
 	CHECK(visible > 0 && visible < 32 * 32);
 
-	CHECK(status.m_convert_off == "Silver Palace supports offline inspection and preview only");
+	CHECK(status.m_convert_off.find("Only a single rigged .glb") != std::string::npos);
 	session.convert();
 	session.update();
 	CHECK(!session.busy() && !status.m_ask_replace && status.m_convert_state == convert_state::idle);

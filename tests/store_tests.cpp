@@ -3,12 +3,16 @@
 
 #include <Windows.h>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <thread>
 
 #include "system/files.h"
+#include "core/game/hash.h"
 #include "core/json.h"
 #include "core/manifest.h"
 #include "system/model_store.h"
+#include "system/wardrobe_store.h"
 
 using namespace rt_meshtool;
 namespace fs = std::filesystem;
@@ -32,7 +36,11 @@ static s_manifest invented(const std::string& name) {
 	return manifest;
 }
 
-static s_manifest invented_sp(const std::string& name) {
+static std::string file_digest(std::string_view bytes) {
+	return sha256({ reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size() });
+}
+
+static s_manifest invented_sp(const std::string& name, std::string_view bytes = "12345") {
 	s_manifest manifest;
 	manifest.m_app = "0.2.0";
 	manifest.m_name = name;
@@ -44,7 +52,7 @@ static s_manifest invented_sp(const std::string& name) {
 	manifest.m_outfit_id = "default";
 	manifest.m_outfit = "Default";
 	manifest.m_variants = { { "Accessory", "On" } };
-	manifest.m_files = { { "model.blk", 5, std::string(64, 'd') } };
+	manifest.m_files = { { "model.blk", bytes.size(), file_digest(bytes) } };
 	manifest.m_parts = { { "body", "model.blk", "Characters/hero/Body.uasset", "hero_skel" } };
 	return manifest;
 }
@@ -56,10 +64,10 @@ static void write_model(const fs::path& folder, const std::string& name) {
 	std::ofstream(folder / manifest_name, std::ios::binary) << manifest_text(invented(name));
 }
 
-static void write_model_sp(const fs::path& folder, const std::string& name) {
+static void write_model_sp(const fs::path& folder, const std::string& name, std::string_view bytes = "12345") {
 	fs::create_directories(folder);
-	std::ofstream(folder / "model.blk") << "12345";
-	std::ofstream(folder / manifest_name, std::ios::binary) << manifest_text(invented_sp(name));
+	std::ofstream(folder / "model.blk", std::ios::binary) << bytes;
+	std::ofstream(folder / manifest_name, std::ios::binary) << manifest_text(invented_sp(name, bytes));
 }
 
 TEST(json) {
@@ -231,6 +239,107 @@ static void test_place(const fs::path& models) {
 	CHECK(fs::exists(place.m_folder / "model.blk"));
 }
 
+static void write_set(const fs::path& folder, std::string_view bytes = "made") {
+	fs::create_directories(folder);
+	auto manifest = invented_sp("Dress");
+	manifest.m_files.clear();
+	manifest.m_parts.front().m_file = "Dress.utoc";
+	for (const auto* name : { "Dress.utoc", "Dress.ucas", "Dress.pak" }) {
+		std::ofstream(folder / name, std::ios::binary) << bytes;
+		manifest.m_files.push_back({ name, bytes.size(), file_digest(bytes) });
+	}
+	std::ofstream(folder / manifest_name, std::ios::binary) << manifest_text(manifest);
+}
+
+TEST(store_sp_cleanup) {
+	constexpr auto sp = game_id::silver_palace;
+	const auto collision = make_work_folder(work), extra = make_work_folder(work), changed = make_work_folder(work), missing = make_work_folder(work);
+	if (collision.empty() || extra.empty() || changed.empty() || missing.empty()) {
+		CHECK(false);
+		return;
+	}
+	std::ofstream(collision / "Dress.pak") << "keep";
+	write_set(extra);
+	std::ofstream(extra / "Other.pak") << "mine";
+	write_set(changed);
+	std::ofstream(changed / "Dress.pak") << "keep";
+	write_set(missing);
+	fs::remove(missing / "Dress.ucas");
+	const auto preserved = [&] {
+		CHECK(read_file(collision / "Dress.pak", 16) == "keep");
+		CHECK(read_file(extra / "Other.pak", 16) == "mine");
+		CHECK(read_file(changed / "Dress.pak", 16) == "keep" && fs::exists(changed / manifest_name) && fs::exists(changed / "Dress.ucas"));
+		CHECK(read_file(missing / "Dress.pak", 16) == "made" && fs::exists(missing / manifest_name));
+	};
+	for (const auto& folder : { collision, extra, changed, missing }) {
+		drop_sp_work_folder(folder);
+		const auto then = fs::file_time_type::clock::now() - std::chrono::hours(30);
+		for (const auto& entry : fs::directory_iterator(folder))
+			fs::last_write_time(entry.path(), then);
+		fs::last_write_time(folder, then);
+	}
+	preserved();
+	CHECK(!fs::exists(extra / manifest_name) && !fs::exists(extra / "Dress.pak"));
+	tidy_models(work, sp);
+	tidy_models(work);
+	preserved();
+}
+
+TEST(store_sp_replacement) {
+	constexpr auto sp = game_id::silver_palace;
+	const auto place = work / "hero" / "dress", staged = make_work_folder(work);
+	CHECK(!staged.empty());
+	if (staged.empty())
+		return;
+	write_set(place);
+	write_set(staged, "next");
+	const auto replace = [&] { return place_model(work, staged, place, at_once, sp); };
+	std::ofstream(place / "Dress.pak") << "keep";
+	CHECK(replace() == store_result::refused);
+	CHECK(remove_model(work, place, at_once, sp) == store_result::refused);
+	CHECK(read_file(place / "Dress.pak", 16) == "keep" && read_file(place / "Dress.ucas", 16) == "made" && fs::exists(place / manifest_name));
+	CHECK(read_file(staged / "Dress.pak", 16) == "next");
+	write_set(place);
+	for (const auto& name : { fs::path("Dress.pak"), fs::path(manifest_name) }) {
+		fs::create_hard_link(place / name, work / "alias");
+		CHECK(replace() == store_result::refused && remove_model(work, place, at_once, sp) == store_result::refused);
+		CHECK(fs::equivalent(place / name, work / "alias"));
+		fs::remove(work / "alias");
+	}
+	write_model_sp(place, "Other");
+	for (const auto* name : { "Dress.pak", "Dress.utoc", "Dress.ucas" })
+		fs::remove(place / name);
+	CHECK(replace() == store_result::refused && fs::exists(place / "model.blk"));
+	fs::remove(place / "model.blk");
+	write_set(place);
+	std::ofstream(staged / "Dress.pak") << "keep";
+	CHECK(replace() == store_result::refused && read_file(place / "Dress.pak", 16) == "made");
+	write_set(staged, "next");
+	CHECK(replace() == store_result::done && read_file(place / "Dress.pak", 16) == "next");
+	const auto backup = work / "_old-abcdefgh-dress";
+	write_set(backup);
+	std::ofstream(backup / "Dress.ucas") << "keep";
+	tidy_models(work, sp);
+	CHECK(read_file(backup / "Dress.ucas", 16) == "keep" && fs::exists(backup / manifest_name));
+}
+
+TEST(store_no_replace) {
+	constexpr auto sp = game_id::silver_palace;
+	const auto place = find_place(work, "hero", "Costume", sp);
+	CHECK(!place.m_taken && place.m_folder == work / "hero" / "costume");
+	const auto staged = make_work_folder(work);
+	CHECK(!staged.empty());
+	if (staged.empty())
+		return;
+	write_model_sp(staged, "Costume");
+	write_model_sp(place.m_folder, "Other"); // taken after the lookup
+	std::ofstream(place.m_folder / "model.blk") << "54321";
+	CHECK(place_model(work, staged, place.m_folder, at_once, sp, false) != store_result::done);
+	CHECK(read_file(place.m_folder / "model.blk", 10) == "54321" && fs::exists(place.m_folder / manifest_name));
+	CHECK(read_file(staged / "model.blk", 10) == "12345" && fs::exists(staged / manifest_name));
+	CHECK(place_model(work, staged, work / "hero" / "costume_2", at_once, sp, false) == store_result::done);
+}
+
 static void test_tidy(const fs::path& models) {
 	// ended after the old one was moved away, and after the new one was in its place
 	write_model(models / "_old-abcdefgh-lost", "Lost");
@@ -244,6 +353,64 @@ static void test_tidy(const fs::path& models) {
 	CHECK(!fs::exists(models / "_old-abcdefgh-lost") && !fs::exists(models / "_old-abcdefgh-kept"));
 	CHECK(fs::exists(models / "somebody" / "kept" / "model.blk"));
 	CHECK(fs::exists(models / "_new-abcdefgh") && !fs::exists(models / "_new-hgfedcba"));
+}
+
+// a conversion that was ended before it wrote its manifest, which is the last file
+static void test_leftovers(const fs::path& root) {
+	constexpr auto sp = game_id::silver_palace;
+	const auto models = root / "leftovers";
+	const auto leave = [&](const wchar_t* name, const char* file, std::chrono::minutes age) {
+		fs::create_directories(models / name);
+		std::ofstream(models / name / file) << "half";
+		const auto then = fs::file_time_type::clock::now() - age;
+		fs::last_write_time(models / name / file, then);
+		fs::last_write_time(models / name, then);
+		return models / name;
+	};
+	using std::chrono::minutes;
+	const auto old = leave(L"_new-aaaaaaaa", "made.ucas", minutes(5)), young = leave(L"_new-bbbbbbbb", "made.ucas", minutes(0));
+	const auto foreign = leave(L"_new-cccccccc", "holiday.txt", minutes(5)), other = leave(L"_new-mine", "made.ucas", minutes(5));
+	const auto abandoned = models / "_new-eeeeeeee";
+	write_set(abandoned);
+	fs::last_write_time(abandoned, fs::file_time_type::clock::now() - std::chrono::hours(30));
+	{
+		std::optional<c_library_lock> writing(models); // of another thread, as another program would hold it
+		std::thread([&] { tidy_models(models, sp); }).join();
+		CHECK(fs::exists(old) && fs::exists(abandoned / manifest_name));
+	}
+	tidy_models(models);
+	CHECK(fs::exists(old) && fs::exists(abandoned / manifest_name)); // not a Genshin model
+	tidy_models(models, sp);
+	CHECK(!fs::exists(abandoned) && read_file(old / "made.ucas", 16) == "half" && fs::exists(young) && fs::exists(foreign) && fs::exists(other));
+	fs::last_write_time(young / "made.ucas", fs::file_time_type::clock::now() - std::chrono::hours(30));
+	fs::last_write_time(young, fs::file_time_type::clock::now() - std::chrono::hours(30));
+	tidy_models(models);
+	CHECK(read_file(young / "made.ucas", 16) == "half" && fs::exists(foreign) && fs::exists(other));
+	const auto block = leave(L"_new-dddddddd", "model.blk", minutes(1800));
+	tidy_models(models, sp);
+	CHECK(fs::exists(block) && read_file(young / "made.ucas", 16) == "half");
+	tidy_models(models);
+	CHECK(!fs::exists(block));
+}
+
+static void test_wait_for_lock(const fs::path& root) {
+	const auto models = root / "waiting";
+	fs::create_directories(models);
+	std::optional<c_library_lock> writing(models);
+	const auto wait = [&](std::chrono::milliseconds patience, std::stop_token cancel) { // in another thread, this one could enter again
+		bool entered = false;
+		std::thread([&] {
+			std::optional<c_library_lock> lock;
+			entered = wait_for_lock(lock, models, patience, cancel);
+		}).join();
+		return entered;
+	};
+	CHECK(!wait(std::chrono::milliseconds(100), {}));
+	std::stop_source stop;
+	stop.request_stop();
+	CHECK(!wait(std::chrono::minutes(1), stop.get_token()));
+	writing.reset();
+	CHECK(wait(std::chrono::milliseconds(0), {}));
 }
 
 static void test_foreign_sp(const fs::path& models) {
@@ -287,8 +454,7 @@ static void test_title_isolation(const fs::path& models) {
 	CHECK(remove_model(models, place.m_folder, at_once) == store_result::refused);
 	CHECK(fs::exists(other / "card.png") && fs::exists(place.m_folder / manifest_name));
 	const auto next = make_work_folder(models);
-	write_model_sp(next, "Costume");
-	std::ofstream(next / "model.blk") << "54321";
+	write_model_sp(next, "Costume", "54321");
 	CHECK(place_model(models, next, place.m_folder, at_once, sp) == store_result::done);
 	CHECK(read_file(place.m_folder / "model.blk", 10) == "54321");
 	CHECK(remove_model(models, place.m_folder, at_once, sp) == store_result::done);
@@ -313,6 +479,48 @@ static void test_title_isolation(const fs::path& models) {
 	CHECK(fs::exists(other / manifest_name) && fs::exists(unknown / manifest_name));
 }
 
+// from the folder of an earlier version: only what is complete and nothing but ours
+TEST(store_moves_models) {
+	constexpr auto sp = game_id::silver_palace;
+	const auto old = work / "old", models = work / "new";
+	const auto add = [&](const char* name) {
+		const auto folder = old / "hero" / name;
+		write_model_sp(folder, name);
+		auto manifest = invented_sp(name);
+		for (const auto& file : manifest.m_files)
+			std::ofstream(folder / file.m_name, std::ios::binary) << std::string(file.m_bytes, 'x');
+		return folder;
+	};
+	CHECK(move_models(old, models, sp) == 0 && !fs::exists(models));
+	fs::create_directory(models);
+	const auto good = add("good"), crowded = add("crowded"), damaged = add("damaged"), taken = add("taken"), open = add("open");
+	std::ofstream(crowded / "notes.txt") << "mine";
+	fs::resize_file(damaged / "model.blk", 1);
+	write_model_sp(models / "hero" / "taken", "Somebody");
+	write_model(old / "other" / "genshin", "Genshin");
+	std::ofstream(old / "readme.txt") << "mine";
+	{
+		std::optional<c_library_lock> writing(old); // another program converts into it
+		size_t left = 0;
+		std::thread([&] { left = move_models(old, models, sp); }).join();
+		CHECK(left == 5 && fs::exists(good / manifest_name));
+	}
+	const HANDLE reader = CreateFileW((open / "model.blk").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	CHECK(move_models(old, models, sp) == 4);
+	CloseHandle(reader);
+	CHECK(!fs::exists(good) && list_models(models).size() == 2 && fs::exists(models / "hero" / "good" / "model.blk"));
+	CHECK(fs::exists(crowded / "notes.txt") && fs::exists(damaged / manifest_name) && fs::exists(taken / manifest_name));
+	CHECK(fs::exists(old / "other" / "genshin" / manifest_name) && fs::exists(old / "readme.txt"));
+	CHECK(move_models(old, models, sp) == 3 && !fs::exists(open));
+	// at last the empty folders go too
+	fs::remove(crowded / "notes.txt");
+	fs::remove_all(damaged);
+	fs::remove_all(taken);
+	fs::remove_all(old / "other");
+	fs::remove(old / "readme.txt");
+	CHECK(move_models(old, models, sp) == 0 && !fs::exists(old) && list_models(models).size() == 4);
+}
+
 TEST(store) {
 	test_manifest();
 	const auto models = work / "models";
@@ -324,4 +532,6 @@ TEST(store) {
 	test_foreign_sp(models);
 	test_tidy(models);
 	test_title_isolation(work / "mixed");
+	test_leftovers(work);
+	test_wait_for_lock(work);
 }

@@ -1,9 +1,17 @@
 {
   "name": "rt-meshtool",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "license": "GPL-3.0-or-later",
   "dependencies": [
-    "directx-headers"
+    "directx-headers",
+    {
+      "name": "libarchive",
+      "default-features": false,
+      "features": [ "bzip2", "lzma" ]
+    }
+  ],
+  "overrides": [
+    { "name": "libarchive", "version": "3.8.9" }
   ],
   "vcpkg-configuration": {
     "default-registry": {

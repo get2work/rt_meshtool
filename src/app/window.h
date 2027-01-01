@@ -19,10 +19,18 @@ struct s_window_options {
 	std::string m_updated;         // "vX.Y.Z" it was just updated to, shown once
 
 	// for the demo, rt_meshtool.exe leaves these alone
+	bool m_snapshot = false; // no session, not even for game and library discovery
+	rt_meshtool::s_form* m_snapshot_form = nullptr; // optional persistent form for an editable snapshot
 	float m_scale = 0.f; // instead of that of the monitor
-	fgui::s_pointf m_size{ 1160.f, 860.f }; // FlashGUI fits the frame to the work area
+	fgui::s_pointf m_size{ 1120.f, 750.f }; // FlashGUI fits the frame to the work area
 	// before the page is drawn. true: it shows what was written into the two, and what the user does has no effect
 	std::function<bool(fgui::c_ui_context& ui, rt_meshtool::s_status& status, rt_meshtool::s_form& form)> m_instead;
+
+	bool uses_settings() const { return !m_snapshot && !m_instead; }
+
+	bool uses_settings(const rt_meshtool::s_scripts_folder& scripts) const {
+		return uses_settings() && scripts.m_state == rt_meshtool::folder_state::good && scripts.m_path.is_absolute();
+	}
 };
 
 /*

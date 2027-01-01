@@ -6,8 +6,10 @@
 
 #include "core/build/guard.h"
 #include "core/sp/cooked_geometry.h"
+#include "core/sp/model_mesh.h"
 #include "core/sp/sp.h"
 #include "sp_fixtures.h"
+#include "sp_model_fixtures.h"
 
 using namespace rt_meshtool;
 
@@ -299,6 +301,92 @@ TEST(sp_cooked_geometry_sections) {
 		CHECK(picture.m_width == 64 && picture.m_height == 64 && picture.m_rgba.size() == 64 * 64 * 4);
 		CHECK(std::ranges::any_of(picture.m_rgba, [](uint8_t b) { return b != 0; }));
 	}
+}
+
+TEST(sp_cooked_preview_arms) {
+	sp::c_cooked_mesh body(sp_fixture::body());
+	auto& lod = body.m_lods.at(0);
+	auto& skin = lod.m_sections.at(1);
+	const auto bone = [&](const char* name) { return static_cast<uint16_t>(body.skeleton().at(name)); };
+	skin.m_bones = { bone("hand_r"), bone("index_03_r"), bone("lowerarm_twist_01_r"), bone("spine_03"), bone("upperarm_l") };
+	skin.m_influences = 4;
+	auto weights = std::span(lod.m_weights).subspan(skin.m_first_vertex, skin.m_vertices);
+	for (auto& row : weights)
+		row = { 3, 0, 0, 0, 255, 0, 0, 0 };
+	weights[0] = { 0, 1, 2, 3, 50, 60, 70, 75 };
+	weights[1] = { 4, 0, 0, 0, 255, 0, 0, 0 };
+	const auto bytes = body.to_package();
+	const auto model = sp::read_cooked_model(bytes, {});
+	CHECK(model.m_shapes.size() == 2 && model.m_hidden == 0);
+	const auto& cloth = model.m_shapes.at(0);
+	const auto& arms = model.m_shapes.at(1).m_arms;
+	CHECK(cloth.m_arms.size() == cloth.m_positions.size() && arms.size() == skin.m_vertices);
+	if (arms.size() != skin.m_vertices || cloth.m_arms.empty())
+		return;
+	CHECK(cloth.m_arms.at(0)[2] == 0);
+	CHECK(cloth.m_arms.at(2 * sp_fixture::tube_rings * sp_fixture::tube_sides)[0] == .15f);
+	CHECK(arms[0][0] == -.15f && arms[0][1] == 1.35f && arms[0][2] == 180 / 255.f);
+	CHECK(arms[1][0] == .15f && arms[1][1] == 1.35f && arms[1][2] == 1.f);
+	CHECK(std::abs(arms[0][3] - std::atan2(-.8, .6)) < 1e-6 && arms[0][3] == arms[1][3]);
+	CHECK(arms[2][2] == 0 && arms[3][2] == 0);
+
+	std::vector<uint32_t> slots;
+	const auto strict = sp::read_cooked_geometry(bytes, {}, &slots);
+	CHECK((slots == std::vector<uint32_t>{ 0, 1 }));
+	CHECK(strict.at(1).m_arms == arms && strict.at(1).m_positions == model.m_shapes.at(1).m_positions);
+	CHECK(sp::c_cooked_mesh(bytes).to_package() == bytes);
+
+	std::fill_n(lod.m_indices.begin(), 3 * lod.m_sections.at(0).m_triangles, 0u);
+	const auto visible = sp::read_cooked_model(body.to_package(), {});
+	CHECK(visible.m_hidden == 1 && visible.m_shapes.size() == 1 && visible.m_shapes.at(0).m_arms == arms);
+	CHECK(visible.m_materials.at(0) == model.m_materials.at(1));
+
+	weights[2] = { 0, 4, 0, 0, 127, 128, 0, 0 };
+	CHECK(sp::read_cooked_model(body.to_package(), {}).m_shapes.at(0).m_arms.empty());
+	weights[3][4] = 254; // still validate the rest of an unsupported skin
+	bool damaged = false;
+	try {
+		sp::read_cooked_model(body.to_package(), {});
+	} catch (const c_data_error& error) {
+		damaged = error.kind() == problem_kind::file_damaged;
+	}
+	CHECK(damaged);
+}
+
+TEST(sp_cooked_preview_arms_reference) {
+	auto bytes = sp_fixture::body();
+	c_writer root;
+	root.write(std::array<double, 10>{ 0, 0, 0, 1, 0, 0, 90, 1, 1, 1 });
+	const auto pattern = root.take();
+	const auto found = std::ranges::search(bytes, pattern);
+	CHECK(!found.empty());
+	if (found.empty())
+		return;
+	const auto offset = static_cast<size_t>(found.begin() - bytes.begin());
+	patch(bytes, offset, std::array<double, 10>{ 1, 0, 0, 0, 0, 0, 90, 2, 1, 1 });
+	const auto transformed = sp::read_cooked_model(bytes, {});
+	const auto& left = transformed.m_shapes.at(0).m_arms.at(2 * sp_fixture::tube_rings * sp_fixture::tube_sides);
+	CHECK(left[0] == .3f && left[1] == .45f && std::abs(left[3] - std::atan2(.8, 1.2)) < 1e-6);
+	patch(bytes, offset, 0.); // finite but no rotation quaternion
+	const auto unsupported = sp::read_cooked_model(bytes, {});
+	CHECK(unsupported.m_shapes.at(0).m_arms.empty() && unsupported.m_shapes.at(1).m_arms.empty());
+	CHECK(unsupported.m_shapes.at(0).m_positions == transformed.m_shapes.at(0).m_positions);
+}
+
+TEST(sp_cooked_preview_arms_unverified) {
+	auto bytes = sp_fixture::body();
+	const auto hand = std::ranges::search(bytes, std::string_view("hand_l"));
+	CHECK(!hand.empty());
+	if (hand.empty())
+		return;
+	CHECK(!sp::read_cooked_model(bytes, {}).m_shapes.at(0).m_arms.empty());
+	hand.back() = 'x';
+	CHECK(!sp::read_zen(bytes).m_rig.m_bones.empty());
+	CHECK(sp::read_cooked_model(bytes, {}).m_shapes.at(0).m_arms.empty());
+	hand.back() = 'r'; // duplicate name: no verified rig even though the geometry is readable
+	CHECK(sp::read_zen(bytes).m_rig.m_bones.empty());
+	const auto shapes = sp::read_cooked_geometry(bytes, {});
+	CHECK(shapes.size() == 2 && shapes[0].m_arms.empty() && shapes[1].m_arms.empty());
 }
 
 TEST(sp_cooked_geometry_bytes) {

@@ -2,6 +2,7 @@
 #include "core/convert.h"
 
 #include <algorithm>
+#include <bit>
 #include <map>
 #include <memory>
 #include <new>
@@ -52,6 +53,15 @@ namespace rt_meshtool {
 			s_game_texture m_original;
 			s_texture m_texture;
 			uint32_t m_largest_side = largest_texture;
+			size_t m_native = 0; // index in m_pictures, one-based
+			std::shared_ptr<const s_bc_chain> m_detail;
+			bool m_detailed_atlas = false;
+		};
+
+		struct s_native_picture {
+			std::filesystem::path m_file;
+			size_t m_bytes = 0;
+			size_t m_uses = 0;
 		};
 
 		class c_conversion {
@@ -69,9 +79,11 @@ namespace rt_meshtool {
 			void read_face();
 			void share(const std::vector<size_t>& group);
 			bool share_below(const std::vector<size_t>& group);
-			void add_texture(uint32_t bundle, s_texture texture, uint32_t largest_side = largest_texture);
+			void add_texture(uint32_t bundle, s_texture texture, uint32_t largest_side = largest_texture, bool detailed_atlas = false);
 			size_t picture_number(const std::filesystem::path& file, bool srgb);
-			s_texture read_texture(const std::filesystem::path& file, bool srgb);
+			s_texture read_texture(const std::filesystem::path& file, byte_view content, bool srgb, size_t budget, size_t& retained, std::span<const s_texture> pictures = {});
+			const s_texture& packing_picture(size_t number);
+			void add_direct(uint32_t bundle, size_t number);
 			s_texture limited_texture(uint32_t bundle, size_t picture);
 			s_drawn_sub_mesh& sub_mesh_of(const s_sharing_part& part) { return m_targets[part.m_mesh].m_drawn.m_sub_meshes[part.m_sub_mesh]; }
 			void same_square(s_part_textures& textures);
@@ -99,6 +111,10 @@ namespace rt_meshtool {
 			std::vector<s_texture> m_pictures;         // number 1 is the first
 			std::map<std::pair<std::filesystem::path, bool>, size_t> m_picture_numbers;
 			std::map<uint32_t, size_t> m_whole_pictures; // of textures that the mod replaces wherever they are used
+			// A picture can feed several bundles, so limit both the source cache and the output.
+			size_t m_source_budget = 96 << 20, m_output_budget = 96 << 20;
+			std::map<size_t, s_native_picture> m_native;
+			std::map<size_t, s_texture> m_normalized;
 			std::vector<s_new_texture> m_textures;
 			std::map<uint32_t, std::vector<int64_t>> m_replaced; // the changed meshes of each bundle
 			std::vector<uint32_t> m_variant_prefabs; // the element forms' prefabs, for the manifest hashes
@@ -256,14 +272,11 @@ namespace rt_meshtool {
 		}
 	}
 
-	s_texture c_conversion::read_texture(const std::filesystem::path& file, bool srgb) {
+	s_texture c_conversion::read_texture(const std::filesystem::path& file, byte_view content, bool srgb, size_t budget, size_t& retained, std::span<const s_texture> pictures) {
 		s_problem problem;
-		const auto content = read_mod_file(m_request.m_mod, file, problem);
-		if (!content)
-			throw s_refused{ problem };
 		const auto name = file.filename().u8string();
 		const std::string_view shown(reinterpret_cast<const char*>(name.data()), name.size());
-		auto texture = read_dds(*content, shown, srgb, problem, false, m_cancel, largest_texture);
+		auto texture = read_replacement(content, shown, srgb, budget, retained, problem, m_cancel, pictures);
 		if (m_cancel.stop_requested())
 			throw s_cancelled{};
 		if (!texture)
@@ -284,9 +297,9 @@ namespace rt_meshtool {
 		return std::move(*texture);
 	}
 
-	void c_conversion::add_texture(uint32_t bundle, s_texture texture, uint32_t largest_side) {
+	void c_conversion::add_texture(uint32_t bundle, s_texture texture, uint32_t largest_side, bool detailed_atlas) {
 		if (std::none_of(m_textures.begin(), m_textures.end(), [&](const s_new_texture& each) { return each.m_bundle == bundle; })) // else it is the same picture
-			m_textures.push_back({ bundle, load_texture(*m_game, bundle), std::move(texture), largest_side });
+			m_textures.push_back({ bundle, load_texture(*m_game, bundle), std::move(texture), largest_side, 0, {}, detailed_atlas });
 	}
 
 	size_t c_conversion::picture_number(const std::filesystem::path& file, bool srgb) {
@@ -294,11 +307,21 @@ namespace rt_meshtool {
 		if (!added)
 			return known->second;
 		try {
-			auto texture = read_texture(file, srgb);
-			const auto same = std::find_if(m_pictures.begin(), m_pictures.end(), [&](const s_texture& each) { return each.m_srgb == texture.m_srgb && each.m_width == texture.m_width && each.m_levels == texture.m_levels; });
-			known->second = static_cast<size_t>(same - m_pictures.begin()) + 1;
-			if (same == m_pictures.end())
+			s_problem problem;
+			const auto content = read_mod_file(m_request.m_mod, file, problem);
+			if (!content)
+				throw s_refused{ problem };
+			size_t retained = 0;
+			auto texture = read_texture(file, *content, srgb, m_source_budget, retained, m_pictures);
+			known->second = matching_picture(m_pictures, texture);
+			if (!known->second) {
+				known->second = m_pictures.size() + 1;
+				if (retained) {
+					m_source_budget -= retained;
+					m_native.emplace(known->second, s_native_picture{ file, retained });
+				}
 				m_pictures.push_back(std::move(texture));
+			}
 			return known->second;
 		} catch (...) {
 			m_picture_numbers.erase(known);
@@ -358,6 +381,35 @@ namespace rt_meshtool {
 				part.m_pictures[0] = number;
 	}
 
+	const s_texture& c_conversion::packing_picture(size_t number) {
+		const auto& source = m_pictures[number - 1];
+		if (std::has_single_bit(source.m_width) && std::has_single_bit(source.m_height))
+			return source;
+		const auto [known, added] = m_normalized.try_emplace(number);
+		if (added) {
+			// Normalize only the top, from the same snapshot that was used to compare the parts.
+			auto file = write_dds({ source.m_width, source.m_height, source.m_srgb });
+			const auto& top = source.m_levels.front();
+			file.insert(file.end(), top.begin(), top.end());
+			size_t ignored = 0;
+			known->second = read_texture(m_native.at(number).m_file, file, source.m_srgb, 0, ignored);
+		}
+		return known->second;
+	}
+
+	void c_conversion::add_direct(uint32_t bundle, size_t number) {
+		if (std::ranges::find(m_textures, bundle, &s_new_texture::m_bundle) != m_textures.end())
+			return;
+		const auto source = m_native.find(number);
+		if (source == m_native.end() || source->second.m_bytes > m_output_budget) {
+			add_texture(bundle, packing_picture(number));
+			return;
+		}
+		m_output_budget -= source->second.m_bytes;
+		++source->second.m_uses;
+		m_textures.push_back({ bundle, load_texture(*m_game, bundle), {}, 0, number });
+	}
+
 	void c_conversion::collect_textures() {
 		// parts that have the same textures in the game, in the order they are drawn
 		std::vector<std::vector<size_t>> alike;
@@ -398,10 +450,16 @@ namespace rt_meshtool {
 			}
 			for (size_t kind = 0; kind < carried_textures.size(); ++kind)
 				if (const size_t number = m_brought[group[0]][kind]; number && std::all_of(group.begin(), group.end(), [&](size_t part) { return m_brought[part][kind] == number; }))
-					add_texture(*texture_of(*m_parts[group[0]].m_material, carried_textures[kind]), m_pictures[number - 1]);
+					add_direct(*texture_of(*m_parts[group[0]].m_material, carried_textures[kind]), number);
 		}
 		for (const auto& [bundle, number] : m_whole_pictures)
-			add_texture(bundle, m_pictures[number - 1]);
+			add_direct(bundle, number);
+		m_normalized.clear();
+		for (size_t i = 0; i < m_pictures.size(); ++i) {
+			const auto source = m_native.find(i + 1);
+			if (source == m_native.end() || !source->second.m_uses)
+				m_pictures[i] = {};
+		}
 
 		// every layout still addresses the separate pieces
 		for (auto& target : m_targets)
@@ -415,7 +473,7 @@ namespace rt_meshtool {
 			const auto blocks = original.level(0);
 			return { static_cast<uint32_t>(original.m_object.m_width), static_cast<uint32_t>(original.m_object.m_height), original.srgb(), { { blocks.begin(), blocks.end() } } };
 		}
-		const auto& texture = m_pictures[picture - 1];
+		const auto& texture = packing_picture(picture);
 		const auto size = limited_size(texture.m_width, texture.m_height);
 		size_t level = 0;
 		while ((std::max)(texture.m_width >> level, 1u) != size.m_width || (std::max)(texture.m_height >> level, 1u) != size.m_height)
@@ -469,19 +527,32 @@ namespace rt_meshtool {
 			throw s_refused{ problem };
 		m_mod.m_warnings.insert(m_mod.m_warnings.end(), layout->m_notes.begin(), layout->m_notes.end());
 		for (const auto& texture : layout->m_textures) {
-			std::vector<const s_texture*> used;
+			std::vector<const s_texture*> used, native;
+			const auto use = [&](size_t number) {
+				used.push_back(&picture(texture.m_bundle, number));
+				const auto& source = number ? m_pictures[number - 1] : *used.back();
+				const bool eligible = carried_textures[texture.m_kind] != texture_kind::normal_map && m_native.contains(number) &&
+					(std::max)(source.m_width, source.m_height) > largest_texture && std::has_single_bit(source.m_width) && std::has_single_bit(source.m_height);
+				native.push_back(eligible ? &source : nullptr);
+			};
 			for (const auto& source : layout->m_sources) {
 				const auto kind = std::find(source.m_textures.begin(), source.m_textures.end(), texture.m_bundle);
-				used.push_back(kind == source.m_textures.end() ? nullptr : &picture(texture.m_bundle, source.m_pictures[static_cast<size_t>(kind - source.m_textures.begin())]));
+				if (kind != source.m_textures.end())
+					use(source.m_pictures[static_cast<size_t>(kind - source.m_textures.begin())]);
+				else {
+					used.push_back(nullptr);
+					native.push_back(nullptr);
+				}
 			}
 			if (layout->m_fixed) {
 				const auto whole = m_whole_pictures.find(texture.m_bundle);
-				used.push_back(&picture(texture.m_bundle, whole == m_whole_pictures.end() ? 0 : whole->second));
+				use(whole == m_whole_pictures.end() ? 0 : whole->second);
 			}
-			auto packed = packed_texture(layout->m_packing, used, texture.m_shift, m_cancel);
+			auto packed = packed_replacement(layout->m_packing, used, native, texture.m_shift, m_output_budget, m_cancel);
 			if (!packed)
 				throw s_cancelled{};
-			add_texture(texture.m_bundle, std::move(*packed), largest_shared_side);
+			const bool detailed = packed->m_levels.size() > 1;
+			add_texture(texture.m_bundle, std::move(*packed), largest_shared_side, detailed);
 			report(convert_stage::building_model, 0.24f);
 		}
 		apply_packing(layout->m_packing, meshes, layout->m_parts);
@@ -503,7 +574,7 @@ namespace rt_meshtool {
 			const auto &brought = m_brought[group[i]], &other = m_brought[group[1 - i]];
 			if (!brought[0] || !brought[1] || brought[0] == other[0] || brought[1] == other[1])
 				return false;
-			const auto &diffuse = m_pictures[brought[0] - 1], &light_map = m_pictures[brought[1] - 1];
+			const auto &diffuse = packing_picture(brought[0]), &light_map = packing_picture(brought[1]);
 			sides[i] = (std::min)({ diffuse.m_width, diffuse.m_height, light_map.m_width, light_map.m_height });
 		}
 		auto& mesh = m_targets[first.m_mesh].m_drawn;
@@ -511,7 +582,7 @@ namespace rt_meshtool {
 		if (sides[0] < 4 || sides[1] < 4 || !can_share_textures(mesh, sub_meshes, sides, { read_uv_sets(material), read_uv_sets(*second.m_material) }))
 			return false;
 		for (size_t i = 0; i < 2; ++i) {
-			parts[i] = { m_pictures[m_brought[group[i]][0] - 1], m_pictures[m_brought[group[i]][1] - 1] };
+			parts[i] = { packing_picture(m_brought[group[i]][0]), packing_picture(m_brought[group[i]][1]) };
 			same_square(parts[i]);
 		}
 		s_problem problem;
@@ -656,19 +727,35 @@ namespace rt_meshtool {
 
 	void c_conversion::write_textures() {
 		float all = 1.f, done = 0.f;
-		const auto weight = [](const s_new_texture& each) { return static_cast<float>(each.m_texture.m_width) * static_cast<float>(each.m_texture.m_height); };
+		const auto weight = [&](const s_new_texture& each) {
+			const auto& texture = each.m_native ? m_pictures[each.m_native - 1] : each.m_texture;
+			return static_cast<float>(texture.m_width) * static_cast<float>(texture.m_height);
+		};
 		for (const auto& each : m_textures)
 			all += weight(each);
 		for (auto& each : m_textures) {
 			const float cost = weight(each);
-			// what the mod took over from the game stays the game's
-			if (!has_same_picture(each.m_original, each.m_texture)) {
+			if (each.m_native || each.m_detailed_atlas) {
+				auto& texture = each.m_native ? m_pictures[each.m_native - 1] : each.m_texture;
+				auto files = replace_pixels(each.m_original, texture);
+				auto& blocks = files[1].m_data;
+				const auto& object = each.m_original.m_object;
+				const bool same = has_same_picture(each.m_original, texture) && static_cast<size_t>(object.m_levels) == texture.m_levels.size() &&
+					std::ranges::equal(blocks, byte_view(each.m_original.m_content.m_files[1].m_data).subspan(object.m_stream_offset, blocks.size()));
+				if (!each.m_native || !--m_native.at(each.m_native).m_uses)
+					texture.m_levels.clear();
+				if (!same)
+					pack(each.m_bundle, "texture", each.m_original.m_content.m_container, files);
+				if (m_whole_pictures.contains(each.m_bundle) || std::ranges::any_of(m_parts, [&](const s_sharing_part& part) { return part.m_material->m_diffuse == each.m_bundle; }))
+					each.m_detail = std::make_shared<const s_bc_chain>(s_bc_chain{ 7, texture.m_width, texture.m_height, std::move(blocks) });
+			} else if (!has_same_picture(each.m_original, each.m_texture)) {
 				if (!complete_levels(each.m_texture, each.m_largest_side, m_cancel))
 					throw s_cancelled{};
 				pack(each.m_bundle, "texture", each.m_original.m_content.m_container, replace_pixels(each.m_original, each.m_texture));
 			}
 			report(convert_stage::textures, 0.3f + 0.55f * ((done += cost) / all));
 		}
+		m_pictures.clear();
 	}
 
 	// the game draws the old triangles of the smoothing data instead of the new mesh, so the two always go together
@@ -684,6 +771,12 @@ namespace rt_meshtool {
 	s_image c_conversion::picture_of(uint32_t bundle) {
 		const auto made = std::find_if(m_textures.begin(), m_textures.end(), [&](const s_new_texture& each) { return each.m_bundle == bundle; });
 		if (made != m_textures.end()) {
+			if (made->m_native || made->m_detailed_atlas) {
+				auto picture = direct_texture_picture(made->m_detail);
+				if (!made->m_original.srgb())
+					picture.m_detail.reset();
+				return picture;
+			}
 			// one that holds the pictures of several parts is larger, each part should look as good as alone
 			const uint32_t side = (std::max)(made->m_texture.m_width, made->m_texture.m_height), wanted = card_texture * (std::max)(side / largest_texture, 1u);
 			size_t level = 0;

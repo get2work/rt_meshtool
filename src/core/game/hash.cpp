@@ -9,10 +9,11 @@
 #pragma comment(lib, "bcrypt.lib")
 
 namespace rt_meshtool {
-	std::string sha256(byte_view data) {
+	template <size_t bytes>
+	static std::array<uint8_t, bytes> digest_of(BCRYPT_ALG_HANDLE algorithm, byte_view data, const char* failure) {
 		BCRYPT_HASH_HANDLE hash = nullptr;
-		std::array<uint8_t, 32> digest{};
-		bool done = BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0));
+		std::array<uint8_t, bytes> digest{};
+		bool done = BCRYPT_SUCCESS(BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0));
 		while (done && !data.empty()) {
 			const auto part = data.first((std::min)(data.size(), size_t{ 1 } << 30)); // the function takes 32 bits
 			done = BCRYPT_SUCCESS(BCryptHashData(hash, const_cast<uint8_t*>(part.data()), static_cast<ULONG>(part.size()), 0));
@@ -22,8 +23,16 @@ namespace rt_meshtool {
 		if (hash)
 			BCryptDestroyHash(hash);
 		if (!done)
-			refuse_data("windows could not make a sha-256", problem_kind::internal);
+			refuse_data(failure, problem_kind::internal);
+		return digest;
+	}
 
+	std::array<uint8_t, 20> sha1(byte_view data) {
+		return digest_of<20>(BCRYPT_SHA1_ALG_HANDLE, data, "windows could not make a sha-1");
+	}
+
+	std::string sha256(byte_view data) {
+		const auto digest = digest_of<32>(BCRYPT_SHA256_ALG_HANDLE, data, "windows could not make a sha-256");
 		static constexpr std::string_view digits = "0123456" // in two parts, tools/guard.ps1 refuses long numbers
 			"789abcdef";
 		std::string text;

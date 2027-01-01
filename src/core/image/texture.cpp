@@ -195,8 +195,47 @@ namespace rt_meshtool {
 		}
 	}
 
+	static uint64_t bc_bytes(uint32_t format, uint32_t width, uint32_t height) noexcept {
+		const uint32_t divisor = format == 1 || format == 4 ? 2 : 1;
+		uint64_t total = 0;
+		for (;;) {
+			total += bc7_size(width, height) / divisor;
+			if (width == 1 && height == 1)
+				return total;
+			width = (std::max)(width / 2, 1u);
+			height = (std::max)(height / 2, 1u);
+		}
+	}
+
+	static size_t bc_chain_size(uint32_t format, uint32_t width, uint32_t height) noexcept {
+		if (!width || !height || width > 512 || height > 512 || width % 4 || height % 4 || !format || (format > 5 && format != 7))
+			return 0;
+		return static_cast<size_t>(bc_bytes(format, width, height));
+	}
+
+	static bool detail_fits(uint32_t format, uint32_t width, uint32_t height, size_t bytes) noexcept {
+		return (format == 1 || format == 2 || format == 3 || format == 7) && width && height &&
+			width <= largest_texture_side && height <= largest_texture_side && width % 4 == 0 && height % 4 == 0 && bytes <= 32 * 1024 * 1024;
+	}
+
+	bool valid_preview_detail(const s_bc_chain& chain) noexcept {
+		return detail_fits(chain.m_format, chain.m_width, chain.m_height, chain.m_blocks.size()) &&
+			chain.m_blocks.size() == bc_bytes(chain.m_format, chain.m_width, chain.m_height);
+	}
+
+	bool valid_bc_chain(const s_bc_chain& chain) noexcept {
+		return !chain.m_blocks.empty() && chain.m_blocks.size() == bc_chain_size(chain.m_format, chain.m_width, chain.m_height);
+	}
+
+	std::shared_ptr<const s_bc_chain> make_bc_chain(uint32_t format, const s_image& picture, std::span<const uint8_t> blocks) {
+		if (blocks.empty() || blocks.size() != bc_chain_size(format, picture.m_width, picture.m_height))
+			return {};
+		return std::make_shared<const s_bc_chain>(s_bc_chain{ format, picture.m_width, picture.m_height, { blocks.begin(), blocks.end() } });
+	}
+
 	// what the shader saw through the mod loader, written in the colour space of the game's texture
 	static void change_space(s_image& image, bool to_srgb) {
+		image.m_bc.reset();
 		const auto& curve = srgb_curve();
 		std::array<uint8_t, 256> table;
 		for (size_t i = 0; i < 256; ++i)
@@ -256,6 +295,30 @@ namespace rt_meshtool {
 		return std::move(texture);
 	}
 
+	static uint32_t bc_format(pixel_format format) noexcept {
+		switch (format) {
+		case pixel_format::bc1: return 1;
+		case pixel_format::bc2: return 2;
+		case pixel_format::bc3: return 3;
+		case pixel_format::bc7: return 7;
+		default: return 0;
+		}
+	}
+
+	static bool has_native_chain(std::span<const uint8_t> file, const s_dds_header& header) {
+		if (header.m_other_space || number(file, 76) != 32 || number(file, 24) > 1 || (header.m_pixels == new_header && number(file, 140) != 1))
+			return false;
+		const uint32_t format = bc_format(header.m_format);
+		const auto width = header.m_texture.m_width, height = header.m_texture.m_height;
+		// read_header takes only the top for non-power-of-two conversions. Check the entire authored chain here.
+		return format && number(file, 28) == level_count(width, height) && file.size() - header.m_pixels == bc_bytes(format, width, height);
+	}
+
+	static bool has_native_bc7(std::span<const uint8_t> file, const s_dds_header& header) {
+		return header.m_format == pixel_format::bc7 && detail_fits(7, header.m_texture.m_width, header.m_texture.m_height, file.size() - header.m_pixels) &&
+			has_native_chain(file, header);
+	}
+
 	bool is_same_texture(std::span<const uint8_t> a, std::span<const uint8_t> b, bool srgb, bool first_level) {
 		std::array<s_dds_header, 2> headers;
 		const std::array files{ a, b };
@@ -267,6 +330,12 @@ namespace rt_meshtool {
 		if (file_width != headers[1].m_texture.m_width || file_height != headers[1].m_texture.m_height)
 			return false;
 		const bool scaled = scaled_sides(file_width, file_height, 0) != std::array{ file_width, file_height };
+		// direct replacements keep native BC7 levels even when read_dds would scale the top
+		if (!first_level && scaled && (std::max)(file_width, file_height) > 512) {
+			const bool native_a = has_native_bc7(a, headers[0]), native_b = has_native_bc7(b, headers[1]);
+			if (native_a || native_b)
+				return native_a && native_b && std::ranges::equal(a.subspan(headers[0].m_pixels), b.subspan(headers[1].m_pixels));
+		}
 		const auto one_level = [&](const s_dds_header& header) { return first_level || scaled || header.m_other_space ? 1u : header.m_levels; };
 		const uint32_t levels = one_level(headers[0]);
 		if (levels != one_level(headers[1]))
@@ -308,16 +377,48 @@ namespace rt_meshtool {
 		return true;
 	}
 
-	std::optional<s_image> read_dds_picture(std::span<const uint8_t> file, bool srgb, uint32_t most_side) {
+	std::optional<s_texture> read_native_bc7(std::span<const uint8_t> file, bool srgb) {
 		s_dds_header header;
-		s_problem problem;
-		if (!read_header(file, {}, srgb, header, problem))
+		s_problem ignored;
+		if (!read_header(file, {}, srgb, header, ignored) || !has_native_bc7(file, header))
 			return std::nullopt;
+		auto& texture = header.m_texture;
+		auto blocks = file.subspan(header.m_pixels);
+		header.m_levels = level_count(texture.m_width, texture.m_height);
+		texture.m_levels.reserve(header.m_levels);
+		for (uint32_t i = 0; i < header.m_levels; ++i) {
+			const auto width = (std::max)(texture.m_width >> i, 1u), height = (std::max)(texture.m_height >> i, 1u);
+			const auto level = blocks.first(static_cast<size_t>(bc7_size(width, height)));
+			texture.m_levels.emplace_back(level.begin(), level.end());
+			blocks = blocks.subspan(level.size());
+		}
+		return std::move(texture);
+	}
+
+	std::shared_ptr<const s_bc_chain> read_dds_detail(std::span<const uint8_t> file, size_t budget) {
+		s_dds_header header;
+		s_problem ignored;
+		if (!budget || !read_header(file, {}, true, header, ignored) || !has_native_chain(file, header))
+			return {};
+		const uint32_t format = bc_format(header.m_format);
+		auto width = header.m_texture.m_width, height = header.m_texture.m_height;
+		auto blocks = file.subspan(header.m_pixels);
+		while ((std::max)(width, height) > 512) {
+			if (blocks.size() <= budget && detail_fits(format, width, height, blocks.size()))
+				return std::make_shared<const s_bc_chain>(s_bc_chain{ format, width, height, { blocks.begin(), blocks.end() } });
+			blocks = blocks.subspan(static_cast<size_t>(level_size(header.m_format, width, height)));
+			width = (std::max)(width / 2, 1u);
+			height = (std::max)(height / 2, 1u);
+		}
+		return {};
+	}
+
+	static s_image dds_picture(std::span<const uint8_t> file, const s_dds_header& header, bool srgb, uint32_t most_side, uint32_t mip_side) {
 		auto width = header.m_texture.m_width, height = header.m_texture.m_height;
 		uint32_t level = 0;
 		// the file's own smaller levels, if it has them
 		size_t at = header.m_pixels;
-		while (level + 1 < header.m_levels && (std::max)(width, height) > 2 * most_side) {
+		while (level + 1 < header.m_levels && (std::max)(width, height) > mip_side) {
 			at += static_cast<size_t>(level_size(header.m_format, width, height));
 			width = (std::max)(width / 2, 1u);
 			height = (std::max)(height / 2, 1u);
@@ -349,7 +450,30 @@ namespace rt_meshtool {
 			change_space(picture, srgb);
 		while ((std::max)(picture.m_width, picture.m_height) > most_side && picture.m_width > 1 && picture.m_height > 1)
 			picture = halved(picture, srgb);
+		// A filtered top need not match the file's next mip, even at the same size.
+		if (!header.m_other_space && picture.m_width == width && picture.m_height == height && number(file, 28) == level + level_count(width, height))
+			picture.m_bc = make_bc_chain(bc_format(header.m_format), picture, file.subspan(at));
 		return picture;
+	}
+
+	std::optional<s_image> read_dds_picture(std::span<const uint8_t> file, bool srgb, uint32_t most_side) {
+		s_dds_header header;
+		s_problem problem;
+		if (!read_header(file, {}, srgb, header, problem))
+			return std::nullopt;
+		return dds_picture(file, header, srgb, most_side, 2 * most_side);
+	}
+
+	std::optional<s_image> read_dds_normal(std::span<const uint8_t> file, uint32_t most_side) {
+		s_dds_header header;
+		s_problem problem;
+		if (!most_side || most_side > 2048 || !read_header(file, {}, false, header, problem) || header.m_other_space)
+			return std::nullopt;
+		// bound a decode without a mip tail and leave the pixels intact for checking the normal encoding
+		const auto side = (std::max)(header.m_texture.m_width, header.m_texture.m_height);
+		if (header.m_levels == 1 && side > 2048)
+			return std::nullopt;
+		return dds_picture(file, header, false, side, most_side);
 	}
 
 	namespace {

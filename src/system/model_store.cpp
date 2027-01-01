@@ -3,6 +3,8 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <bcrypt.h>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -10,7 +12,10 @@
 #include <tuple>
 
 #include "system/files.h"
+#include "system/scripts_folder.h"
 #include "system/wardrobe_store.h"
+
+#pragma comment(lib, "bcrypt.lib")
 
 namespace fs = std::filesystem;
 
@@ -85,7 +90,299 @@ namespace rt_meshtool {
 		return SetFileInformationByHandle(file, FileDispositionInfoEx, &now, sizeof(now)) || SetFileInformationByHandle(file, FileDispositionInfo, &later, sizeof(later));
 	}
 
+	namespace sp_store {
+		static bool work_name(const fs::path& path) {
+			const auto name = path.filename().native();
+			return name.starts_with(work_prefix) && name.size() == work_prefix.size() + random_length &&
+				name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz234567", work_prefix.size()) == name.npos;
+		}
+
+		static void require(bool ok) {
+			if (!ok)
+				throw store_result::refused;
+		}
+
+		static bool single_stream(HANDLE file) {
+			alignas(FILE_STREAM_INFO) uint8_t buffer[1024]{};
+			if (!GetFileInformationByHandleEx(file, FileStreamInfo, buffer, sizeof(buffer))) {
+				DWORD flags = 0;
+				return GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) && !(flags & FILE_NAMED_STREAMS);
+			}
+			const auto& stream = *reinterpret_cast<const FILE_STREAM_INFO*>(buffer);
+			constexpr std::wstring_view unnamed = L"::$DATA";
+			return !stream.NextEntryOffset && stream.StreamNameLength == unnamed.size() * sizeof(wchar_t) && std::wstring_view(stream.StreamName, unnamed.size()) == unnamed;
+		}
+
+		static BY_HANDLE_FILE_INFORMATION inspect(HANDLE file, bool directory) {
+			BY_HANDLE_FILE_INFORMATION info{};
+			constexpr DWORD unsafe = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_OFFLINE |
+				FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+			require(GetFileType(file) == FILE_TYPE_DISK && GetFileInformationByHandle(file, &info) && !(info.dwFileAttributes & unsafe) &&
+				bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == directory &&
+				(directory || (info.nNumberOfLinks == 1 && (info.nFileIndexHigh || info.nFileIndexLow) && single_stream(file))));
+			return info;
+		}
+
+		// Windows reopens the destination parent for write access during a rename. Never share delete.
+		static constexpr DWORD rename_share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
+		static file_handle hold(const fs::path& path, bool directory, bool deleting, DWORD share = FILE_SHARE_READ) {
+			const DWORD access = (directory ? FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY : GENERIC_READ) | (deleting ? DELETE : 0);
+			const auto file = CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING,
+				FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL, nullptr);
+			if (file == INVALID_HANDLE_VALUE) {
+				const auto error = GetLastError();
+				throw error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? store_result::refused : result_of(error);
+			}
+			file_handle pin(file, &CloseHandle);
+			inspect(file, directory);
+			return pin;
+		}
+
+		static std::vector<file_handle> pin_tree(const fs::path& path, DWORD share = FILE_SHARE_READ) {
+			wchar_t device[1024];
+			constexpr std::wstring_view prefix = LR"(\Device\)";
+			require(check_directory(path) == folder_state::good && QueryDosDeviceW(path.root_name().c_str(), device, 1024) &&
+				std::wstring_view(device).starts_with(prefix) && std::wstring_view(device).find(L'\\', prefix.size()) == prefix.npos);
+			std::vector<file_handle> pins;
+			auto parent = path.root_path();
+			for (const auto& part : path.relative_path()) {
+				parent /= part;
+				pins.push_back(hold(parent, true, false, parent == path ? share : FILE_SHARE_READ));
+			}
+			return pins;
+		}
+
+		static void check_bytes(HANDLE file, const s_manifest_file& expected) {
+			BCRYPT_HASH_HANDLE hash = nullptr;
+			require(BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0)));
+			const std::unique_ptr<void, decltype(&BCryptDestroyHash)> cleanup(hash, &BCryptDestroyHash);
+			std::vector<uint8_t> buffer(1 << 20);
+			for (uint64_t left = expected.m_bytes; left;) {
+				const auto count = static_cast<DWORD>((std::min)(left, static_cast<uint64_t>(buffer.size())));
+				DWORD read = 0;
+				require(ReadFile(file, buffer.data(), count, &read, nullptr) && read == count && BCRYPT_SUCCESS(BCryptHashData(hash, buffer.data(), count, 0)));
+				left -= count;
+			}
+			uint8_t bytes[32];
+			require(BCRYPT_SUCCESS(BCryptFinishHash(hash, bytes, sizeof(bytes), 0)));
+			constexpr std::string_view digits = "01234" "56789abcdef";
+			size_t i = 0;
+			for (const auto byte : bytes) {
+				require(expected.m_sha256[i++] == digits[byte >> 4]);
+				require(expected.m_sha256[i++] == digits[byte & 15]);
+			}
+		}
+
+		// Older manifests can describe loose parts. A container always needs its two companions.
+		static bool complete(const s_manifest& model) {
+			const fs::path toc(model.m_parts.front().m_file);
+			const bool container = _wcsicmp(toc.extension().c_str(), L".utoc") == 0;
+			if (container ? model.m_parts.size() != 1 : model.m_finished || toc.extension() != L".blk")
+				return false;
+			unsigned pieces = 0;
+			for (const auto& file : model.m_files) {
+				if (file.m_name == card_name || file.m_name == saved_preview_name)
+					continue;
+				const fs::path name(file.m_name);
+				if (!container) {
+					if (!file.m_bytes || (name.extension() != L".blk" && name.extension() != L".ucas"))
+						return false;
+					continue;
+				}
+				if (!file.m_bytes || _wcsicmp(name.stem().c_str(), toc.stem().c_str()) != 0)
+					return false;
+				const auto ext = name.extension();
+				if (_wcsicmp(ext.c_str(), L".utoc") && _wcsicmp(ext.c_str(), L".pak") && _wcsicmp(ext.c_str(), L".ucas"))
+					return false;
+				++pieces;
+			}
+			return !container || pieces == 3;
+		}
+
+		struct s_set {
+			file_handle m_folder;
+			std::vector<file_handle> m_files;
+			std::vector<BY_HANDLE_FILE_INFORMATION> m_ids;
+			std::string m_text;
+			s_manifest m_model;
+
+			explicit s_set(const fs::path& path, bool moving = true) : m_folder(hold(path, true, moving)) {}
+
+			// Windows needs the children closed for a directory rename. Keep the directory pinned,
+			// compare every identity and byte again afterwards, and delete only by those handles.
+			void verify(const fs::path& path, bool deleting, bool exclusive) {
+				const bool again = !m_text.empty();
+				const auto open = [&](const fs::path& name) {
+					auto file = hold(path / name, false, deleting);
+					const auto info = inspect(file.get(), false);
+					if (again) {
+						const auto& before = m_ids.at(m_files.size());
+						require(info.dwVolumeSerialNumber == before.dwVolumeSerialNumber && info.nFileIndexHigh == before.nFileIndexHigh &&
+							info.nFileIndexLow == before.nFileIndexLow && CompareFileTime(&info.ftCreationTime, &before.ftCreationTime) == 0);
+					} else
+						m_ids.push_back(info);
+					m_files.push_back(std::move(file));
+					return (uint64_t{ info.nFileSizeHigh } << 32) | info.nFileSizeLow;
+				};
+				const auto size = open(fs::path(manifest_name));
+				require(size && size <= largest_manifest);
+				std::string text(static_cast<size_t>(size), '\0');
+				DWORD read = 0;
+				require(ReadFile(m_files.front().get(), text.data(), static_cast<DWORD>(size), &read, nullptr) && read == size);
+				if (again)
+					require(text == m_text);
+				else {
+					auto model = parse_manifest(text);
+					require(model && model->m_game_id == game_id::silver_palace && complete(*model));
+					m_model = std::move(*model);
+					m_text = std::move(text);
+				}
+				for (const auto& file : m_model.m_files) {
+					require(open(file.m_name) == file.m_bytes);
+					check_bytes(m_files.back().get(), file);
+				}
+				if (exclusive) {
+					std::error_code error;
+					size_t count = 0;
+					for (fs::directory_iterator it(path, error), end; !error && it != end; it.increment(error))
+						++count;
+					require(!error && count == m_files.size());
+				}
+			}
+
+			void move(const fs::path& to) {
+				const auto name = fs::path(to).make_preferred().native();
+				std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
+				auto& info = *reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+				info.FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+				std::memcpy(info.FileName, name.data(), info.FileNameLength);
+				m_files.clear();
+				if (!SetFileInformationByHandle(m_folder.get(), FileRenameInfo, &info, static_cast<DWORD>(buffer.size()))) {
+					const auto error = GetLastError();
+					throw error == ERROR_ACCESS_DENIED ? store_result::in_use : result_of(error);
+				}
+			}
+
+			void publish(const fs::path& source, const fs::path& target) {
+				move(target);
+				try {
+					verify(target, false, true);
+				} catch (...) {
+					move(source);
+					throw;
+				}
+			}
+
+			void erase() {
+				for (const auto& file : m_files)
+					inspect(file.get(), false);
+				while (!m_files.empty()) {
+					if (!mark_deleted(m_files.back().get()))
+						throw result_of(GetLastError());
+					m_files.pop_back(); // manifest last
+				}
+				mark_deleted(m_folder.get()); // only if empty
+			}
+		};
+
+		static fs::path absolute_path(const fs::path& path) {
+			std::error_code error;
+			require(!path.empty() && path.native().find(L'\0') == std::wstring::npos && !is_remote(path));
+			auto result = fs::absolute(path, error);
+			require(!error && result.has_filename());
+			return result;
+		}
+
+		static void erase(const fs::path& folder, bool work) {
+			const auto path = absolute_path(folder), parent = path.parent_path();
+			auto pins = pin_tree(work ? parent : parent.parent_path());
+			if (!work)
+				pins.push_back(hold(parent, true, true));
+			{
+				s_set model(path);
+				if (work && GetFileAttributesW((path / manifest_name).c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) {
+					mark_deleted(model.m_folder.get()); // an empty work folder, never its contents
+					return;
+				}
+				model.verify(path, true, false);
+				require(work || parent.filename() == model.m_model.m_character_id);
+				model.erase();
+			}
+			if (!work)
+				mark_deleted(pins.back().get());
+		}
+
+		static void recover(const fs::path& folder) {
+			const auto path = absolute_path(folder), models = path.parent_path();
+			const auto name = path.filename().native();
+			const auto dash = old_prefix.size() + random_length;
+			require(name[dash] == L'-' && name.substr(old_prefix.size(), random_length).find_first_not_of(L"abcdefghijklmnopqrstuvwxyz01234" L"56789") == name.npos);
+			const auto parents = pin_tree(models, rename_share);
+			s_set old(path);
+			old.verify(path, true, true);
+			const auto character = models / old.m_model.m_character_id, place = character / name.substr(dash + 1);
+			require(is_ours(character) && is_ours(place) && is_plain_name(old.m_model.m_character_id) && is_plain_name(to_text(place.filename())));
+			CreateDirectoryW(character.c_str(), nullptr);
+			const auto parent = hold(character, true, false, rename_share);
+			if (GetFileAttributesW(place.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) {
+				old.publish(path, place);
+				return;
+			}
+			s_set current(place, false);
+			current.verify(place, false, false);
+			require(current.m_model.m_character_id == old.m_model.m_character_id && current.m_model.m_name == old.m_model.m_name);
+			old.erase();
+		}
+
+		static store_result place(const fs::path& work, const fs::path& destination, bool replace) {
+			try {
+				const auto source = absolute_path(work), target = absolute_path(destination), character = target.parent_path();
+				require(work_name(source) && source.parent_path() == character.parent_path() && is_plain_name(to_text(target.filename())));
+				const auto parents = pin_tree(source.parent_path(), rename_share);
+				s_set staged(source);
+				staged.verify(source, false, true);
+				require(is_plain_name(staged.m_model.m_character_id) && character.filename() == staged.m_model.m_character_id);
+				CreateDirectoryW(character.c_str(), nullptr);
+				const auto parent = hold(character, true, false, rename_share);
+				if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) {
+					staged.publish(source, target);
+					return store_result::done;
+				}
+				require(replace);
+				s_set old(target);
+				old.verify(target, true, true);
+				require(old.m_model.m_character_id == staged.m_model.m_character_id && old.m_model.m_name == staged.m_model.m_name);
+				const auto backup = source.parent_path() / (std::wstring(old_prefix) + from_utf8(random_name()) + L"-" + target.filename().native());
+				old.move(backup);
+				try {
+					old.verify(backup, true, true);
+					staged.publish(source, target);
+				} catch (...) {
+					old.move(target);
+					throw;
+				}
+				try {
+					old.erase();
+				} catch (store_result) {
+					// Already published. Recovery may retry a complete backup, never a partial one.
+				}
+				return store_result::done;
+			} catch (store_result result) {
+				return result;
+			}
+		}
+	}
+
 	static store_result delete_listed(const fs::path& folder, game_id id) {
+		if (id == game_id::silver_palace) {
+			try {
+				sp_store::erase(folder, false);
+				return store_result::done;
+			} catch (store_result result) {
+				return result;
+			}
+		}
 		if (!is_real_folder(folder))
 			return store_result::refused;
 		const auto manifest = read_manifest(folder);
@@ -148,7 +445,7 @@ namespace rt_meshtool {
 		if (id == game_id::genshin && !writer.emplace(models))
 			return store_result::in_use;
 		const auto result = patiently(patience, [&] { return delete_listed(folder, id); });
-		if (result == store_result::done)
+		if (result == store_result::done && id == game_id::genshin)
 			RemoveDirectoryW(character.c_str()); // only if that was its last model
 		return result;
 	}
@@ -227,6 +524,16 @@ namespace rt_meshtool {
 		RemoveDirectoryW(work.c_str());
 	}
 
+	void drop_sp_work_folder(const fs::path& work) {
+		if (!sp_store::work_name(work))
+			return;
+		try {
+			sp_store::erase(work, true);
+		} catch (store_result) {
+			// Unverified or busy: keep everything.
+		}
+	}
+
 	static store_result move_folder(const fs::path& from, const fs::path& to, game_id id) {
 		if (!is_real_folder(from) || !belongs_to(from, id))
 			return store_result::refused;
@@ -237,10 +544,14 @@ namespace rt_meshtool {
 		return error == ERROR_ACCESS_DENIED ? store_result::in_use : result_of(error);
 	}
 
-	store_result place_model(const fs::path& models, const fs::path& work, const fs::path& place, std::chrono::milliseconds patience, game_id id) {
+	store_result place_model(const fs::path& models, const fs::path& work, const fs::path& place, std::chrono::milliseconds patience, game_id id, bool replace) {
 		const auto character = place.parent_path();
 		if (!is_real_folder(models) || character.parent_path() != models || !is_ours(character) || !is_ours(place) ||
-			work.parent_path() != models || !work.filename().native().starts_with(work_prefix) || !is_real_folder(work) || !belongs_to(work, id))
+			work.parent_path() != models || !work.filename().native().starts_with(work_prefix) || !is_real_folder(work))
+			return store_result::refused;
+		if (id == game_id::silver_palace)
+			return patiently(patience, [&] { return sp_store::place(work, place, replace); });
+		if (!belongs_to(work, id))
 			return store_result::refused;
 		std::optional<c_library_lock> writer;
 		if (id == game_id::genshin) {
@@ -255,7 +566,7 @@ namespace rt_meshtool {
 		if (!is_real_folder(character))
 			return store_result::no_access;
 
-		if (!is_real_folder(place))
+		if (!replace || !is_real_folder(place))
 			return patiently(patience, [&] { return move_folder(work, place, id); });
 
 		const auto old = models / (std::wstring(old_prefix) + from_utf8(random_name()) + L"-" + place.filename().native());
@@ -269,15 +580,38 @@ namespace rt_meshtool {
 		return store_result::done;
 	}
 
+	// of a conversion that was ended while it wrote: the manifest is the last file, so it has none
+	static bool is_leftover(const fs::path& folder, fs::file_time_type::duration age) {
+		const fs::file_time_type::duration quiet = std::chrono::hours(24);
+		if (age < quiet || folder.filename().native().size() != work_prefix.size() + random_length || GetFileAttributesW((folder / manifest_name).c_str()) != INVALID_FILE_ATTRIBUTES)
+			return false;
+		std::error_code error;
+		for (fs::directory_iterator entry(folder, error), end; !error && entry != end; entry.increment(error)) {
+			const auto name = to_text(entry->path().filename());
+			const bool ours = name == card_name || name == saved_preview_name || name.ends_with(".blk");
+			if (!ours || entry->symlink_status(error).type() != fs::file_type::regular || error || fs::file_time_type::clock::now() - entry->last_write_time(error) < quiet)
+				return false;
+		}
+		return !error;
+	}
+
 	void tidy_models(const fs::path& models, game_id id) {
 		if (!is_real_folder(models))
 			return;
-		std::optional<c_library_lock> writer;
-		if (id == game_id::genshin && !writer.emplace(models))
+		const c_library_lock writer(models);
+		if (!writer)
 			return;
 		for (const auto& folder : folders_in(models)) {
 			const auto name = folder.filename().native();
 			if (name.starts_with(old_prefix) && name.size() > old_prefix.size() + random_length + 1) {
+				if (id == game_id::silver_palace) {
+					try {
+						sp_store::recover(folder);
+					} catch (store_result) {
+						// Keep both when either cannot be verified.
+					}
+					continue;
+				}
 				const auto manifest = read_manifest(folder);
 				if (!manifest || manifest->m_game_id != id)
 					continue;
@@ -295,9 +629,57 @@ namespace rt_meshtool {
 			} else if (name.starts_with(work_prefix)) {
 				std::error_code error;
 				const auto changed = fs::last_write_time(folder, error);
-				if (!error && fs::file_time_type::clock::now() - changed > std::chrono::hours(24) && belongs_to(folder, id))
+				if (error)
+					continue;
+				const auto age = fs::file_time_type::clock::now() - changed;
+				if (id == game_id::silver_palace) {
+					if (age > std::chrono::hours(24))
+						drop_sp_work_folder(folder);
+				} else if (age > std::chrono::hours(24) && belongs_to(folder, id))
 					drop_work_folder(folder); // a younger one can belong to a second window
+				else if (is_leftover(folder, age))
+					drop_work_folder(folder);
 			}
 		}
+	}
+
+	// nothing but what the manifest names
+	static bool is_whole(const s_model& model) {
+		if (model.m_damaged)
+			return false;
+		std::error_code error;
+		for (fs::directory_iterator entry(model.m_folder, error), end; !error && entry != end; entry.increment(error)) {
+			const auto name = to_text(entry->path().filename());
+			const auto& files = model.m_manifest.m_files;
+			if (entry->symlink_status(error).type() != fs::file_type::regular || error ||
+				(name != manifest_name && std::ranges::find(files, name, &s_manifest_file::m_name) == files.end()))
+				return false;
+		}
+		return !error;
+	}
+
+	size_t move_models(const fs::path& old, const fs::path& models, game_id id) {
+		if (!is_real_folder(old) || !is_real_folder(models))
+			return 0;
+		size_t left = 0;
+		{
+			const c_library_lock reader(old), writer(models);
+			for (const auto& model : list_models(old)) {
+				if (model.m_manifest.m_game_id != id)
+					continue;
+				++left;
+				const auto character = models / model.m_folder.parent_path().filename(), place = character / model.m_folder.filename();
+				if (!reader || !writer || !is_whole(model))
+					continue;
+				CreateDirectoryW(character.c_str(), nullptr);
+				if (is_real_folder(character) && move_folder(model.m_folder, place, id) == store_result::done) // refused if the place is taken
+					--left;
+				else
+					RemoveDirectoryW(character.c_str()); // only if it is empty
+				RemoveDirectoryW(model.m_folder.parent_path().c_str());
+			}
+		}
+		RemoveDirectoryW(old.c_str());
+		return left;
 	}
 }

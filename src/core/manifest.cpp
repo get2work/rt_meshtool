@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <set>
 
 #include "core/json.h"
 
@@ -89,6 +90,52 @@ namespace rt_meshtool {
 			start = end + 1;
 		}
 		return true;
+	}
+
+	static bool is_package(std::string_view name) {
+		constexpr std::string_view root = "/Game/";
+		if (!name.starts_with(root) || name.size() > 256)
+			return false;
+		name.remove_prefix(root.size());
+		for (;;) {
+			const auto slash = name.find('/');
+			const auto part = name.substr(0, slash);
+			if (part.empty() || part.find_first_of(". ") == 0 || part.find_last_of(". ") == part.size() - 1 || !only(lower(part), "_- ."))
+				return false;
+			if (slash == name.npos)
+				return part.find('.') == part.npos;
+			name.remove_prefix(slash + 1);
+		}
+	}
+
+	static bool read_dependencies(const s_json& root, s_manifest& result) {
+		// operator[] does not distinguish an absent member from an explicit null
+		const auto count = [&](std::string_view key) {
+			return std::ranges::count_if(root.m_members, [&](const auto& member) { return member.first == key; });
+		};
+		const auto finished = count("finished"), packages = count("packages");
+		if (!finished && !packages)
+			return true; // older conversion
+		if (finished > 1 || (finished && root["finished"].m_kind != s_json::kind::boolean))
+			return false;
+		result.m_finished = root["finished"].m_boolean;
+		const auto& list = root["packages"].m_list;
+		if (packages != 1 || list.empty() || list.size() > 1024)
+			return false;
+		std::set<std::string> names;
+		bool replaces = false;
+		for (const auto& entry : list) {
+			const auto &name = entry["package"], &hash = entry["sha256"], &replaced = entry["replaced"];
+			if (entry.m_members.size() != 3 || name.m_kind != s_json::kind::text || hash.m_kind != s_json::kind::text || replaced.m_kind != s_json::kind::boolean)
+				return false;
+			if (!is_package(name.m_text) || !names.insert(lower(name.m_text)).second)
+				return false;
+			if (result.m_finished ? (!hash.m_text.empty() || !replaced.m_boolean) : !is_hash(hash.m_text, 64))
+				return false;
+			result.m_packages.push_back({ name.m_text, hash.m_text, replaced.m_boolean });
+			replaces |= replaced.m_boolean;
+		}
+		return replaces;
 	}
 
 	static bool read_parts(const s_json& list, const std::vector<s_manifest_file>& files, std::vector<s_manifest_part>& parts) {
@@ -237,7 +284,7 @@ namespace rt_meshtool {
 			if (!read_bundles(root["bundles"], result.m_files, result.m_bundles) || !result.m_parts.empty())
 				return std::nullopt;
 		} else {
-			if (!read_parts(root["parts"], result.m_files, result.m_parts) || !result.m_bundles.empty())
+			if (!read_parts(root["parts"], result.m_files, result.m_parts) || !read_dependencies(root, result) || !result.m_bundles.empty())
 				return std::nullopt;
 		}
 		return result;
@@ -302,6 +349,13 @@ namespace rt_meshtool {
 				return member("name", part.m_name) + ", " + member("file", part.m_file) + ", " + member("asset_path", part.m_asset_path) +
 					(part.m_skeleton.empty() ? "" : ", " + member("skeleton", part.m_skeleton));
 			});
+			if (manifest.m_finished || !manifest.m_packages.empty()) {
+				text += manifest.m_finished ? ",\n\t\"finished\": true" : ",\n\t\"finished\": false";
+				text += ",\n\t\"packages\": " + list(manifest.m_packages, [&](const s_package_dependency& dependency) {
+					return member("package", dependency.m_package) + ", " + member("sha256", dependency.m_sha256) +
+						", \"replaced\": " + (dependency.m_replaced ? "true" : "false");
+				});
+			}
 		}
 		return text + "\n}\n";
 	}

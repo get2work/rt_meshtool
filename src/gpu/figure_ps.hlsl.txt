@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+cbuffer material : register(b0) {
+	float cutoff, opacity, gain;
+	uint mode;
+	uint has_surface, has_color, has_normal, unlit;
+};
+
+Texture2D<float4> picture : register(t0);
+Texture2D<float4> grain : register(t1);
+SamplerState repeating : register(s0);
+
+float3 rough_normal(float3 n, float3 position, float2 uv) {
+	float3 x = ddx(position), y = ddy(position);
+	float2 a = ddx(uv), b = ddy(uv);
+	float turn = a.x * b.y - a.y * b.x;
+	// only the directions matter, including the handedness of mirrored UVs
+	float3 across = (b.y * x - a.y * y) * sign(turn);
+	float3 down = (a.x * y - b.x * x) * sign(turn);
+	across -= n * dot(across, n);
+	down -= n * dot(down, n);
+	float2 xy = grain.Sample(repeating, uv).rg * 2 - 1;
+	float z = sqrt(saturate(1 - dot(xy, xy)));
+	if (dot(across, across) < 1e-30 || dot(down, down) < 1e-30)
+		return n;
+	float3 mapped = n * z + normalize(across) * xy.x + normalize(down) * xy.y;
+	return mapped.z > 0 ? normalize(mapped) : n;
+}
+
+float illumination(float3 n) {
+	float key = 0.5 + 0.5 * dot(n, normalize(float3(0.45, 0.75, 0.8)));
+	float fill = 0.5 + 0.5 * dot(n, normalize(float3(-0.7, 0.1, 0.6)));
+	return has_surface ? 0.5 + 0.62 * key * key + 0.1 * fill : 0.42 + 0.52 * key * key + 0.14 * fill;
+}
+
+float4 main(float4 screen : SV_Position, float3 position : TEXCOORD0, float3 normal : TEXCOORD1,
+#ifdef CUTOUT
+	sample float2 uv : TEXCOORD2
+#else
+	float2 uv : TEXCOORD2
+#endif
+) : SV_Target {
+	float4 color = has_color ? picture.Sample(repeating, uv) : float4(0.5, 0.5, 0.5, 1);
+#ifdef CUTOUT
+	clip(color.a - cutoff);
+#endif
+	float alpha = saturate(color.a * opacity);
+	// overlays affect existing coverage only, via the destination blend factors
+	if (mode == 3) return float4(color.rgb, 0);
+	if (mode == 4) return float4(color.rgb * alpha, 0);
+	float3 n = dot(normal, normal) > 1e-24 ? normalize(normal) : float3(0, 0, 1);
+	if (n.z < 0) n = -n;
+	if (has_normal) n = rough_normal(n, position, uv);
+	if (!(unlit && has_color)) color.rgb = saturate(color.rgb * illumination(n));
+	return float4(saturate(color.rgb * gain), mode == 2 ? alpha : 1);
+}
+
+cbuffer camera : register(b1) {
+	float edge_width : packoffset(c2.w);
+};
+
+Texture2DMS<float4, 4> scene : register(t2);
+
+float4 resolve(float4 position : SV_Position) : SV_Target {
+	// load through sRGB, average premultiplied linear light, then recover straight RGB
+	float4 total = 0;
+	[unroll] for (int i = 0; i < 4; ++i)
+		total += scene.Load(int2(position.xy), i);
+	if (total.a == 0) return 0;
+	float3 rgb = saturate(total.rgb / total.a);
+	float3 encoded = rgb <= 0.0031308 ? 12.92 * rgb : 1.055 * pow(abs(rgb), 1.0 / 2.4) - 0.055;
+	// match FlashGUI upload_image: premultiply the encoded bytes, not linear light
+	float alpha = round(total.a * (255.0 / 4.0)) / 255.0;
+	float4 result = float4(round(saturate(encoded) * 255.0) * (alpha / 255.0), alpha);
+	if (edge_width > 0) {
+		uint width, height, samples;
+		scene.GetDimensions(width, height, samples);
+		float2 size = float2(width, height);
+		// the outermost texel must be transparent even under clamp sampling
+		float2 distance_to_edge = min(position.xy, size - position.xy) - 0.5;
+		float2 fade = smoothstep(0.0, edge_width * size, distance_to_edge);
+		result *= fade.x * fade.y;
+	}
+	return result;
+}

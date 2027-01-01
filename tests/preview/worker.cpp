@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "app/preview_pictures.h"
+#include "core/build/saved_preview.h"
 
 #include <Windows.h>
 #include <atomic>
@@ -28,7 +29,7 @@ struct s_gate {
 	std::condition_variable_any m_changed;
 	std::vector<s_call> m_calls;
 	std::vector<s_problem> m_problems;
-	size_t m_wakes = 0;
+	size_t m_wakes = 0, m_hold_cancelled = 0;
 	std::atomic_uint32_t m_opens = 0, m_instances = 0;
 	bool m_static = false, m_small_only = false;
 
@@ -89,7 +90,8 @@ public:
 		const size_t n = current->m_calls.size() + 1;
 		current->m_calls.push_back({ m_id, m_parent, size, yaw, pitch, cancel, n });
 		current->m_changed.notify_all();
-		current->m_changed.wait_for(lock, cancel, 10s, [&] { return current->m_calls[n - 1].m_released; });
+		const auto wait = current->m_hold_cancelled == n ? std::stop_token{} : cancel;
+		current->m_changed.wait_for(lock, wait, 10s, [&] { return current->m_calls[n - 1].m_released; });
 		current->m_calls[n - 1].m_finished = true;
 		// Even cancelled calls return a picture to test the publication barrier.
 		s_preview result;
@@ -276,6 +278,117 @@ static void discontinuity() {
 	check(scene.m_renderer.m_live.empty());
 }
 
+static void return_to_displayed() {
+	s_case scene;
+	auto& gate = scene.m_gate;
+	gate.m_hold_cancelled = 2;
+	scene.frame(0.f);
+	gate.started(1);
+	gate.release(1);
+	gate.completed(1);
+	check(scene.m_pictures.view_due());
+	const auto image = scene.frame(0.f);
+	check(image && !scene.m_pictures.view_due());
+	check(scene.frame(10.f) == image);
+	const auto stale = gate.started(2);
+	check(scene.frame(0.f) == image);
+	check(scene.frame(10.f) == image);
+	gate.release(2);
+	check(stale.m_cancel.stop_requested());
+	check(gate.started(3).m_yaw == 10.f && !scene.m_pictures.view_due());
+	check(scene.frame(10.f) == image);
+	gate.release(3);
+	gate.completed(2);
+	check(scene.m_renderer.m_live.at(scene.frame(10.f)) == 3);
+}
+
+static void card_limit(bool refused) {
+	s_case scene;
+	auto& pictures = scene.m_pictures;
+	auto& gate = scene.m_gate;
+	auto& renderer = scene.m_renderer;
+	renderer.m_refuse = refused;
+	const auto begin = [&] { pictures.begin_frame("a", "x", 1, {}); };
+	const auto card = [&](int option, bool request = true) { return pictures.get({ option }, 56.f, request); };
+	begin();
+	for (int i = 0; i < 96; ++i) {
+		check(!card(i).m_image);
+		check(!card(i).m_image);
+	}
+	pictures.end_frame();
+	for (size_t n = 1; n <= 48; ++n) {
+		gate.started(n);
+		gate.release(n);
+	}
+	gate.completed(48);
+	check(pictures.view_due());
+	begin();
+	for (int i = 0; i < 48; ++i) {
+		const auto shown = card(i);
+		check(refused ? shown.m_failed : renderer.m_live.at(shown.m_image) == i + 1);
+	}
+	for (int i = 48; i < 96; ++i)
+		check(!card(i).m_image);
+	pictures.end_frame();
+	check(!pictures.view_due() && renderer.m_attempts == 48);
+	check(renderer.m_live.size() == (refused ? 0u : 48u));
+	begin();
+	const auto hot = card(0, false);
+	check(!pictures.get({ 96 }, 64.f).m_image);
+	const auto evicted = card(1, false);
+	check(!evicted.m_image && !evicted.m_failed);
+	check(refused ? hot.m_failed : renderer.m_live.contains(hot.m_image));
+	pictures.end_frame();
+	check(gate.started(49).m_pixels == 64);
+	gate.release(49);
+	gate.completed(49);
+	begin();
+	const auto added = pictures.get({ 96 }, 64.f);
+	check(refused ? added.m_failed : renderer.m_live.at(added.m_image) == 49);
+	card(0);
+	for (int i = 2; i < 49; ++i)
+		card(i);
+	check(refused ? pictures.get({ 96 }, 64.f, false).m_failed : renderer.m_live.contains(added.m_image));
+	pictures.end_frame();
+	check(!renderer.m_error && renderer.m_attempts == 49 && !pictures.view_due());
+	begin();
+	check(!pictures.get({ 97 }, 72.f).m_image);
+	pictures.end_frame();
+	check(gate.started(50).m_pixels == 72);
+}
+
+static void hidden_cards() {
+	s_case scene;
+	auto& pictures = scene.m_pictures;
+	auto& gate = scene.m_gate;
+	gate.m_hold_cancelled = 2;
+	const auto frame = [&](bool request) {
+		pictures.begin_frame("a", "x", 1, {});
+		for (int i = 0; i < 3; ++i)
+			check(!pictures.get({ i }, 56.f, request).m_image);
+		pictures.end_frame();
+	};
+	frame(true);
+	gate.started(1);
+	gate.release(1);
+	const auto stale = gate.started(2);
+	check(pictures.view_due());
+	frame(false);
+	check(!pictures.view_due() && scene.m_renderer.m_attempts == 0);
+	frame(true);
+	gate.release(2);
+	check(stale.m_cancel.stop_requested());
+	gate.started(3);
+	check(!pictures.view_due());
+	gate.release(3);
+	gate.completed(2);
+	pictures.begin_frame("a", "x", 1, {});
+	check(scene.m_renderer.m_live.at(pictures.get({ 0 }, 56.f).m_image) == 3);
+	check(!pictures.get({ 1 }, 56.f, false).m_image);
+	pictures.end_frame();
+	check(!pictures.view_due() && scene.m_renderer.m_loads == 1);
+}
+
 static void shutdown() {
 	s_gate fixture;
 	current = &fixture;
@@ -387,7 +500,7 @@ static void first_upload_retry() {
 	gate.started(2);
 	gate.release(2);
 	gate.completed(2);
-	check(draw(2.f).m_retry_after == 0.f);
+	check(draw(2.f).m_retry_after == 0.f && scene.m_pictures.view_due());
 	scene.m_renderer.m_refuse = false;
 	check(draw(2.f).m_image && scene.m_renderer.m_attempts == 3);
 }
@@ -527,6 +640,215 @@ static void linked_source() {
 	check(scene.m_renderer.m_live.size() == 1 && !scene.m_renderer.m_error);
 }
 
+class c_scene_source final : public c_slow_source {
+public:
+	std::shared_ptr<const s_saved_figure> figure(std::span<const uint32_t> options, std::stop_token cancel, s_preview& report) override {
+		// Use the gate even for cancelled scenes, as for the CPU workers above.
+		draw(options, 1, cancel);
+		report.m_partial_warning = std::to_string(options.front());
+		return std::make_shared<s_saved_figure>();
+	}
+};
+
+static std::unique_ptr<c_preview_source> open_scene(const std::filesystem::path&, const std::filesystem::path&) {
+	return std::make_unique<c_scene_source>();
+}
+
+class c_test_target : public c_preview_target {
+public:
+	explicit c_test_target(fgui::c_renderer& renderer) : m_renderer(renderer) {}
+	~c_test_target() override { reset(); }
+
+	void reset() override {
+		if (m_image)
+			m_renderer.unload_image(std::exchange(m_image, 0u));
+	}
+
+	fgui::image_handle draw(const s_saved_figure* replacement, const s_preview_camera& camera) override {
+		check(std::this_thread::get_id() == m_renderer.m_thread);
+		if (replacement)
+			++m_uploads;
+		if (!m_image) {
+			check(replacement);
+			const uint8_t pixel = 1;
+			m_image = m_renderer.load_image(&pixel, 1, 1);
+		}
+		m_views.push_back(camera);
+		return m_fail ? 0u : m_image;
+	}
+
+	fgui::c_renderer& m_renderer;
+	fgui::image_handle m_image{};
+	std::vector<s_preview_camera> m_views;
+	int m_uploads = 0;
+	bool m_fail = false;
+};
+
+class c_preparing_target final : public c_test_target {
+	struct s_plan final : s_prepared {
+		const s_saved_figure* m_scene = nullptr;
+		uint8_t m_call = 0;
+	};
+public:
+	using c_test_target::c_test_target;
+
+	std::shared_ptr<const s_prepared> prepare(const s_saved_figure& figure, std::stop_token cancel) override {
+		const auto result = c_slow_source(1).draw({}, 2, cancel);
+		auto plan = std::make_shared<s_plan>();
+		plan->m_scene = &figure;
+		plan->m_call = result.m_rgba.front();
+		plan->m_can_pose = true;
+		return plan;
+	}
+
+	fgui::image_handle draw_prepared(const s_saved_figure& replacement, const s_prepared* prepared, const s_preview_camera& camera) override {
+		const auto* plan = dynamic_cast<const s_plan*>(prepared);
+		check(plan && plan->m_scene == &replacement && plan->m_call == 4);
+		return draw(&replacement, camera);
+	}
+};
+
+static void prepared_pose() {
+	s_gate gate;
+	current = &gate;
+	gate.m_hold_cancelled = 2;
+	fgui::c_renderer renderer;
+	{
+		auto target = std::make_unique<c_preparing_target>(renderer);
+		auto& pass = *target;
+		c_preview_pictures pictures(renderer, open_scene, [&] { gate.wake(); }, std::move(target));
+		const auto frame = [&](int option, int pose) {
+			pictures.prepare_view();
+			pictures.begin_frame("a", "x", 1, {});
+			const auto shown = pictures.get_view({ option }, 180.f, 13.f, 2.f, 1.f, 0.f, 0.f, true, pose);
+			pictures.end_frame();
+			return shown;
+		};
+		check(!frame(0, 0).m_image);
+		const auto first = gate.started(1);
+		gate.release(1);
+		const auto stale = gate.started(2);
+		check(!frame(1, 0).m_image && !frame(0, 0).m_image);
+		gate.release(2);
+		check(stale.m_cancel.stop_requested() && stale.m_thread == first.m_thread && stale.m_thread != renderer.m_thread);
+		check(gate.started(3).m_pixels == 1 && !pictures.view_due());
+		gate.release(3);
+		check(gate.started(4).m_pixels == 2);
+		gate.release(4);
+		gate.completed(1);
+		check(pictures.view_due());
+		const auto original = frame(0, 0);
+		check(original.m_gpu && original.m_can_pose && !pictures.view_due());
+		check(frame(0, 2).m_image == original.m_image && pictures.view_due());
+		check(frame(0, 2).m_can_pose && !pictures.view_due());
+		check(pass.m_uploads == 1 && pass.m_views.size() == 2 && pass.m_views.back().m_pose == 2);
+		pass.m_fail = true;
+		check(frame(0, 1).m_can_pose && pictures.view_due());
+		const auto fallback = frame(0, 1);
+		check(!fallback.m_gpu && !fallback.m_can_pose && !fallback.m_fallback.empty());
+		check(gate.started(5).m_pixels == 180);
+	}
+	check(renderer.m_live.empty() && !renderer.m_error && gate.m_wakes == 1);
+}
+
+static void model_pass() {
+	s_gate gate;
+	current = &gate;
+	fgui::c_renderer renderer;
+	{
+		auto target = std::make_unique<c_test_target>(renderer);
+		auto& pass = *target;
+		c_preview_pictures pictures(renderer, open_scene, [&] { gate.wake(); }, std::move(target));
+		const auto frame = [&](int option, float yaw, float side = 1480.f) {
+			pictures.prepare_view();
+			pictures.begin_frame("a", "x", 1, {});
+			const auto shown = pictures.get_view({ option }, side, yaw, 4.f, 2.f, -.25f, .1f, true);
+			pictures.end_frame();
+			return shown;
+		};
+		check(!frame(0, 0.f).m_image);
+		const auto first = gate.started(1);
+		check(first.m_thread != renderer.m_thread && !frame(0, 17.f).m_image && !first.m_cancel.stop_requested());
+		gate.release(1);
+		gate.completed(1);
+		check(pictures.view_due() && pass.m_views.empty());
+		const auto initial = frame(0, 17.f);
+		check(initial.m_gpu && initial.m_image && initial.m_text == "0" && initial.m_fallback.empty());
+		const s_preview_camera expected{ 1480, 17.f, 4.f, 2.f, -.25f, .1f };
+		check(pass.m_views.size() == 1 && pass.m_views.front() == expected && !pictures.view_due());
+		check(frame(0, 45.f, 1800.f).m_image == initial.m_image && pictures.view_due() && pass.m_views.size() == 1);
+		check(frame(0, 45.f, 1800.f).m_image == initial.m_image && !pictures.view_due());
+		check(pass.m_views.size() == 2 && pass.m_views.back().m_side == 1800 && pass.m_views.back().m_yaw == 45.f && pass.m_uploads == 1);
+		check(frame(1, 50.f).m_image == initial.m_image);
+		const auto replaced = gate.started(2);
+		check(frame(2, 60.f).m_image == initial.m_image && replaced.m_cancel.stop_requested());
+		gate.started(3);
+		gate.release(3);
+		gate.completed(2);
+		const auto latest = frame(2, 60.f);
+		check(latest.m_gpu && latest.m_text == "2" && pass.m_uploads == 2 && pass.m_views.size() == 3);
+		check(renderer.m_loads == 1 && renderer.m_live.size() == 1);
+	}
+	check(renderer.m_live.empty() && !renderer.m_error && gate.m_calls.size() == 3);
+}
+
+static void model_fallback(bool unsupported) {
+	s_gate gate;
+	current = &gate;
+	fgui::c_renderer renderer;
+	{
+		auto target = std::make_unique<c_test_target>(renderer);
+		auto& pass = *target;
+		pass.m_fail = true;
+		c_preview_pictures pictures(renderer, unsupported ? open_source : open_scene, [&] { gate.wake(); }, std::move(target));
+		const auto frame = [&] {
+			pictures.prepare_view();
+			pictures.begin_frame("a", "x", 1, {});
+			const auto shown = pictures.get_view({ 0 }, 1600.f, 12.f, 0.f, 1.f, 0.f, 0.f, true);
+			pictures.end_frame();
+			return shown;
+		};
+		check(!frame().m_image);
+		if (!unsupported) {
+			gate.started(1);
+			gate.release(1);
+		}
+		gate.completed(1);
+		check(!frame().m_fallback.empty() && renderer.m_live.empty());
+		const size_t n = unsupported ? 1 : 2;
+		const auto cpu = gate.started(n);
+		check(cpu.m_pixels == 768 && cpu.m_yaw == 12.f);
+		gate.release(n);
+		gate.completed(2);
+		const auto shown = frame();
+		check(shown.m_image && !shown.m_gpu && !shown.m_fallback.empty());
+		if (unsupported) {
+			check(shown.m_retry_after < 0.f && frame().m_image == shown.m_image && pass.m_uploads == 0);
+		} else {
+			check(shown.m_retry_after >= 0.f && shown.m_retry_after <= 1.f && pass.m_uploads == 1);
+			if (shown.m_retry_after > .1f)
+				check(!pictures.view_due());
+			pass.m_fail = false;
+			// Wait only for the advertised retry deadline, never for worker progress.
+			std::this_thread::sleep_for(std::chrono::duration<float>(shown.m_retry_after) + 1ms);
+			check(pictures.view_due());
+			const auto pending = frame();
+			check(pending.m_image == shown.m_image && !pending.m_fallback.empty());
+			const auto retry = gate.started(3);
+			check(retry.m_pixels == 1 && !pictures.view_due());
+			for (int i = 0; i < 10; ++i)
+				check(frame().m_image == shown.m_image && !retry.m_cancel.stop_requested());
+			gate.release(3);
+			gate.completed(3);
+			const auto recovered = frame();
+			check(recovered.m_gpu && recovered.m_image != shown.m_image && recovered.m_fallback.empty());
+			check(pass.m_uploads == 2 && pass.m_views.back().m_yaw == 12.f && !pictures.view_due());
+			check(renderer.m_live.size() == 1 && !renderer.m_live.contains(shown.m_image));
+		}
+	}
+	check(renderer.m_live.empty() && !renderer.m_error);
+}
+
 int main() {
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -546,6 +868,10 @@ int main() {
 	run("delayed_angle", delayed_angle);
 	run("unchanged_pixels", unchanged_pixels);
 	run("discontinuity", discontinuity);
+	run("return_to_displayed", return_to_displayed);
+	run("card_limit", [] { card_limit(false); });
+	run("failed_card_limit", [] { card_limit(true); });
+	run("hidden_cards", hidden_cards);
 	run("shutdown", shutdown);
 	run("switch_and_shutdown", [] { switch_and_shutdown(open_source); });
 	run("warm_drag", [] { drag(open_warm); });
@@ -557,5 +883,9 @@ int main() {
 	run("first_upload_retry", first_upload_retry);
 	run("same_angle_retry", same_angle_retry);
 	run("upload_backoff", upload_backoff);
+	run("prepared_pose", prepared_pose);
+	run("model_pass", model_pass);
+	run("model_unavailable", [] { model_fallback(true); });
+	run("model_draw_failure", [] { model_fallback(false); });
 	return failures ? 1 : 0;
 }

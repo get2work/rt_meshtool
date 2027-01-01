@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <semaphore>
 #include <thread>
 
 // Only for the standalone preview worker test. Images contain a draw number.
@@ -10,7 +11,20 @@ namespace fgui {
 
 	class c_renderer {
 	public:
-		float dpi_scale() const noexcept { return 1.f; }
+		struct s_resource_stats {
+			uint32_t m_capacity = 254, m_live_images = 0, m_live_fonts = 0, m_live_targets = 0, m_exhausted_slots = 0, m_pending_releases = 0;
+		};
+		s_resource_stats get_resource_stats() const noexcept {
+			auto stats = m_stats;
+			stats.m_live_images += static_cast<uint32_t>(m_live.size());
+			return stats;
+		}
+		void wake() noexcept { m_wakes.release(); }
+		float dpi_scale() const noexcept { return m_scale; }
+
+		std::counting_semaphore<> m_wakes{ 0 };
+		s_resource_stats m_stats;
+		float m_scale = 1.f;
 
 		image_handle load_image(const uint8_t* pixels, uint32_t, uint32_t) {
 			if (m_thread != std::this_thread::get_id())

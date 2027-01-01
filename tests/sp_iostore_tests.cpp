@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <bcrypt.h>
+#include <cstring>
 #include <fstream>
 #include <initializer_list>
 #include <memory>
 #include <miniz.h>
 
+#include "core/build/saved_preview.h"
 #include "core/sp/catalog.h"
 #include "core/sp/sp.h"
 #include "sp_fixtures.h"
@@ -446,11 +448,28 @@ TEST(sp_iostore_mod_outfits) {
 			CHECK(picture.m_partial_warning.empty());
 		};
 		const uint32_t first[] = { 0 }, second[] = { 1 }, invalid[] = { 2 }, extra[] = { 0, 1 };
+		s_preview report;
+		const auto first_scene = preview->figure({}, {}, report);
+		CHECK(first_scene && !blocked(report.m_problems) && report.m_partial_warning.empty() && report.m_rgba.empty());
 		compare({}, expected);
+		CHECK(preview->figure(first, {}, report) == first_scene);
+		const auto next = preview->figure(second, {}, report);
+		CHECK(next && next != first_scene && !blocked(report.m_problems));
 		compare(second, other);
+		CHECK(!preview->figure(invalid, {}, report) && refused(report));
+		std::stop_source stop;
+		stop.request_stop();
+		CHECK(!preview->figure(second, stop.get_token(), report) && report.m_problems.empty());
+		CHECK(preview->figure(second, {}, report) == next);
 		CHECK(refused(preview->draw(invalid, 64, {})));
 		CHECK(refused(preview->draw(extra, 64, {})));
 		compare(first, expected);
+		preview.reset();
+		if (first_scene && next) {
+			const auto first_image = draw_shapes(first_scene->m_drawn, 64), second_image = draw_shapes(next->m_drawn, 64);
+			CHECK(first_image.m_pixels.size() * 4 == expected.size() && !std::memcmp(first_image.m_pixels.data(), expected.data(), expected.size()));
+			CHECK(second_image.m_pixels.size() * 4 == other.size() && !std::memcmp(second_image.m_pixels.data(), other.data(), other.size()));
+		}
 	};
 	verify(mod);
 	zip_mod(zip, mod);
@@ -482,6 +501,9 @@ TEST(sp_iostore_mod_partial_outfit) {
 			CHECK(!blocked(picture.m_problems) && picture.m_width == 64 && picture.m_height == 64);
 			CHECK(picture.m_rgba == pixels);
 			CHECK(!picture.m_partial_warning.empty() == partial);
+			s_preview report;
+			CHECK(preview->figure(options, {}, report) && report.m_rgba.empty() && report.m_partial_warning == picture.m_partial_warning);
+			CHECK(std::ranges::equal(report.m_problems, picture.m_problems, {}, &s_problem::m_text, &s_problem::m_text));
 			const auto reports = [&](std::string_view text) {
 				return std::ranges::any_of(picture.m_problems, [&](const auto& problem) {
 					return problem.m_text.find(text) != std::string::npos || problem.m_detail.find(text) != std::string::npos;
@@ -559,6 +581,8 @@ TEST(sp_iostore_mod_rejects_ambiguous_or_damaged) {
 	auto made = store(unit, { normal });
 	save(work / "multiple", "Unit_P", made);
 	save(work / "multiple", "Other", made);
+	CHECK(sp::inspect(work / "multiple", {}, {}).m_mods.size() == 2 && refused(sp::open_preview(work / "multiple", {})->draw({}, 64, {})));
+	write_file(work / "multiple" / "Lonely.ucas", made.m_data); // belongs to none
 	CHECK(refused_mod(work / "multiple"));
 	save(work / "mixed", "Unit_P", made);
 	const auto& loose = normal.m_meshes.front();
@@ -574,6 +598,53 @@ TEST(sp_iostore_mod_rejects_ambiguous_or_damaged) {
 	made.m_data.pop_back();
 	save(work / "truncated", "Unit_P", made);
 	CHECK(refused_mod(work / "truncated"));
+}
+
+// what somebody else has finished: said so, its sets listed, and each can be looked at
+TEST(sp_iostore_finished_sets) {
+	const auto root = fs::absolute(work), mod = root / "mod";
+	auto dress = store(unit, { outfit("Default", 0, 150) });
+	dress.m_toc[16] = 6; // as other tools write it
+	save(mod / "Dress", "Dress_100_P", dress);
+	write_file(mod / "Dress" / "Dress_100_P.pak", stub);
+	save(mod / "Other", "Another_100_P", store(body, false, true));
+	save(mod / "Other", "Shine_100_P", store("MI_Cloth"));
+	const auto says = [](const s_inspection& info, std::string_view text) {
+		return std::ranges::any_of(info.m_problems, [&](const s_problem& problem) { return !problem.m_blocks && problem.m_text.find(text) != std::string::npos; });
+	};
+	const auto info = sp::inspect(mod, {}, {});
+	CHECK(!blocked(info.m_problems) && says(info, sp::finished_text) && !info.m_convertible && info.m_parts.empty());
+	CHECK((info.m_mods == std::vector<fs::path>{ mod / "Dress" / "Dress_100_P.utoc", mod / "Other" / "Another_100_P.utoc", mod / "Other" / "Shine_100_P.utoc" }));
+	CHECK(info.m_finished.size() == 3);
+	if (info.m_finished.size() != 3)
+		return;
+	CHECK(info.m_finished[0].m_name == "Dress_100_P" && info.m_finished[0].m_replaces == "Unit, Default: body, hat");
+	CHECK(info.m_finished[0].m_bytes == dress.m_toc.size() + dress.m_data.size() + stub.size());
+	CHECK(info.m_finished[1].m_replaces == "Susan, Default: body" && info.m_finished[2].m_replaces == "Susan, Default: materials or textures only");
+
+	// one of them, by any of its files
+	for (const auto* file : { "Dress_100_P.utoc", "Dress_100_P.ucas", "Dress_100_P.pak" }) {
+		const auto one = sp::inspect(mod / "Dress" / file, {}, {});
+		CHECK(!blocked(one.m_problems) && one.m_mods.empty() && one.m_finished.size() == 1 && one.m_character == "Unit" && one.m_parts.size() == 2 && says(one, sp::finished_text));
+		CHECK(!blocked(sp::open_preview(mod / "Dress" / file, {})->draw({}, 64, {}).m_problems));
+	}
+	CHECK(sp::inspect(mod / "Other" / "Another_100_P_s1.ucas", {}, {}).m_finished.size() == 1);
+	const auto shine = sp::inspect(info.m_mods[2], {}, {});
+	CHECK(!blocked(shine.m_problems) && shine.m_finished.size() == 1 && shine.m_parts.size() == 1 && says(shine, "has no mesh"));
+	const auto picture = sp::open_preview(info.m_mods[2], {})->draw({}, 64, {});
+	CHECK(refused(picture) && picture.m_problems.front().m_text.find("Only materials or textures are changed") != std::string::npos); // no game here to show them on
+	s_convert_request request;
+	request.m_mod = mod / "Dress";
+	const auto result = sp::convert(request, {}, {});
+	CHECK(result.m_status == convert_status::failed && result.m_problems.size() == 1 && result.m_problems[0].m_text == sp::finished_text);
+
+	// a set that cannot be read is listed without a description
+	dress.m_toc[16] = 9;
+	save(mod / "Dress", "Dress_100_P", dress);
+	const auto unread = sp::inspect(mod, {}, {});
+	CHECK(unread.m_finished.size() == 3 && unread.m_finished[0].m_replaces.empty() && refused_mod(mod / "Dress"));
+	fs::remove(mod / "Other" / "Another_100_P.ucas");
+	CHECK(refused_mod(mod / "Other" / "Another_100_P.utoc"));
 }
 
 TEST(sp_iostore_unsupported_patch) {
@@ -669,4 +740,14 @@ TEST(sp_iostore_opt_in_oodle) {
 	CHECK(rows.good());
 	const auto assets = sp::scan_game(work, {}, selected);
 	CHECK(assets.size() == 1 && !assets.front().m_package.m_skeletal_meshes.empty());
+
+	// the key of another version: what it gives is noise, and it must not read as damage alone
+	std::ofstream(path, std::ios::binary | std::ios::trunc) << std::string(32, 'a') << '|' << std::string(63, '0') << "1\n";
+	std::string reason;
+	try {
+		sp::scan_game(work, {}, selected);
+	} catch (const c_data_error& error) {
+		reason = error.what();
+	}
+	CHECK(reason.find("keys do not fit this version of the game") != std::string::npos);
 }

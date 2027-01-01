@@ -24,6 +24,13 @@ namespace rt_meshtool {
 	*/
 	s_game_texture load_texture(const c_game& game, uint32_t bundle);
 
+	s_image game_texture_picture(const s_game_texture& texture, uint32_t most_side); // from load_texture, for the preview
+
+	size_t matching_picture(std::span<const s_texture> pictures, const s_texture& texture); // one-based, zero if new
+	// Only direct replacements may keep non-power-of-two levels. Packing passes no budget or pictures.
+	std::optional<s_texture> read_replacement(byte_view file, std::string_view name, bool srgb, size_t budget, size_t& retained, s_problem& problem, std::stop_token cancel, std::span<const s_texture> pictures = {});
+	s_image direct_texture_picture(std::shared_ptr<const s_bc_chain> detail);
+
 	bool has_same_picture(const s_game_texture& original, const s_texture& texture); // size and first level
 
 	/*

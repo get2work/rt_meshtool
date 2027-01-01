@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/build/figure.h"
 
+#include "core/build/arm_pose.h"
 #include "core/build/new_mesh.h"
 #include "core/image/card.h"
 
@@ -10,6 +11,13 @@ namespace rt_meshtool {
 		for (auto* const vectors : { &shape.m_positions, &shape.m_normals })
 			for (auto& vector : *vectors)
 				vector[0] = -vector[0];
+	}
+
+	static s_figure_shape::s_piece piece_of(std::vector<uint32_t> indices, const s_material& material) {
+		s_figure_shape::s_piece piece{ std::move(indices), material.m_diffuse.value_or(0) };
+		if (material.m_normal_map != material.m_diffuse && material.m_normal_map != material.m_light_map)
+			piece.m_normal_bundle = material.m_normal_map;
+		return piece;
 	}
 
 	std::optional<s_figure_shape> game_shape(const c_game& game, const s_prefab& prefab, const s_renderer& renderer, uint32_t hidden) {
@@ -25,9 +33,11 @@ namespace rt_meshtool {
 				if (i < 32 && (hidden & (1u << i)))
 					continue;
 				const auto source = prefab.bundle_of(renderer.m_materials[i]);
-				const auto diffuse = source ? read_material(game, *source).m_diffuse : std::nullopt;
-				if (diffuse)
-					shape.m_pieces.push_back({ sub_mesh_indices(mesh, mesh.m_sub_meshes[i]), *diffuse });
+				if (!source)
+					continue;
+				const auto material = read_material(game, *source);
+				if (material.m_diffuse)
+					shape.m_pieces.push_back(piece_of(sub_mesh_indices(mesh, mesh.m_sub_meshes[i]), material));
 			}
 			if (shape.m_pieces.empty())
 				return std::nullopt;
@@ -35,6 +45,7 @@ namespace rt_meshtool {
 			shape.m_normals = read_channel<3>(mesh, vertex_channel::normal);
 			shape.m_uvs = read_channel<2>(mesh, vertex_channel::uv0);
 			turn(shape);
+			bind_preview_arms(shape, renderer, mesh);
 			return shape;
 		} catch (const c_data_error&) {
 			return std::nullopt;
@@ -50,9 +61,10 @@ namespace rt_meshtool {
 			shape.m_normals.push_back(drawn.m_positions[i].m_normal);
 			shape.m_uvs.push_back(drawn.m_uvs[i * drawn.m_uv_sets]);
 		}
+		const s_material missing;
 		for (size_t i = 0; i < drawn.m_sub_meshes.size(); ++i)
 			if (!drawn.m_sub_meshes[i].m_indices.empty())
-				shape.m_pieces.push_back({ drawn.m_sub_meshes[i].m_indices, i < materials.size() ? materials[i].m_diffuse.value_or(0) : 0 });
+				shape.m_pieces.push_back(piece_of(drawn.m_sub_meshes[i].m_indices, i < materials.size() ? materials[i] : missing));
 		turn(shape);
 		return shape;
 	}
@@ -61,7 +73,8 @@ namespace rt_meshtool {
 		std::vector<s_card_part> parts;
 		for (const auto* const shape : shapes)
 			for (const auto& piece : shape->m_pieces)
-				parts.push_back({ shape->m_positions, shape->m_normals, shape->m_uvs, piece.m_indices, piece.m_picture && !piece.m_picture->m_pixels.empty() ? piece.m_picture : nullptr });
+				parts.push_back({ shape->m_positions, shape->m_normals, shape->m_uvs, piece.m_indices, piece.m_picture && !piece.m_picture->m_pixels.empty() ? piece.m_picture : nullptr,
+					piece.m_surface ? &*piece.m_surface : nullptr });
 		return parts;
 	}
 

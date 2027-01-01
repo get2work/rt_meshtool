@@ -27,6 +27,11 @@ namespace rt_meshtool {
 		internal           // anything else
 	};
 
+	enum class problem_note : uint8_t {
+		none,
+		unproven // the statement that the game was not seen loading the result
+	};
+
 	struct s_problem {
 		problem_kind m_kind = problem_kind::internal;
 		std::string m_subject; // what it is about: a file name or a character. never a full path
@@ -34,6 +39,7 @@ namespace rt_meshtool {
 		std::string m_detail;  // english, for "Copy details". no full path and no user name
 		bool m_blocks = true;  // false: a warning, converting is possible
 		std::string m_text;    // a sentence for the user, to show as it is. inspect, convert and previews always fill it
+		problem_note m_note = problem_note::none; // for whoever shows some of them in another way
 	};
 
 	// one choice the mod offers, for example a jacket that can be off
@@ -60,6 +66,13 @@ namespace rt_meshtool {
 		std::string m_outfit; // display name, empty if unknown
 	};
 
+	// one .utoc with its .ucas: a mod that somebody else has finished
+	struct s_finished_set {
+		std::string m_name;
+		uint64_t m_bytes = 0;   // of all its files
+		std::string m_replaces; // to show, like "Hero, Outfit: body, hat". empty: unknown
+	};
+
 	struct s_inspection {
 		std::string m_character_id; // a-z, 0-9 and _ only. empty: not recognised
 		std::string m_character;    // to show
@@ -70,6 +83,9 @@ namespace rt_meshtool {
 		std::vector<std::filesystem::path> m_mods; // several mods in the folder: inspect one of these. all fields above are empty then
 		std::vector<s_problem> m_problems;
 		std::vector<s_inspected_part> m_parts; // Silver Palace only
+		bool m_convertible = false;            // Silver Palace only, there most files can just be looked at
+		std::string m_preview_only;            // why it is not convertible, empty if it is
+		std::vector<s_finished_set> m_finished; // Silver Palace only: these are the files of the game already. for each of m_mods, else the only one
 	};
 
 	struct s_convert_request {
@@ -131,6 +147,8 @@ namespace rt_meshtool {
 		std::string m_partial_warning; // only when the picture is missing parts of the selected model
 	};
 
+	struct s_saved_figure;
+
 	/*
 	* @brief Pictures of one mod with any of its options. What was read for one picture is kept for the next, so keep the object as long
 	* as the user looks at the mod: the first picture takes about a second, the others a moment. It writes no files and keeps none open.
@@ -155,14 +173,24 @@ namespace rt_meshtool {
 		}
 
 		/*
-		* @brief On the owning thread after a successful draw. Returns an independent source for another worker, or null if unsupported.
+		* @param options - as for draw. Call on the owning worker, not for camera changes.
+		* @param report - warnings and partial preview text, or failure details. No pixels. Empty after cancellation.
+		* @brief An immutable scene that outlives this source and later selections. Null: fall back to draw unless cancelled.
+		*/
+		virtual std::shared_ptr<const s_saved_figure> figure(std::span<const uint32_t>, std::stop_token, s_preview& report) {
+			report = {};
+			return {};
+		}
+
+		/*
+		* @brief On the owning thread after a successful draw or figure. Returns an independent source for another worker, or null if unsupported.
 		*/
 		virtual std::unique_ptr<c_preview_source> fork_preview() const { return {}; }
 	};
 
 	/*
 	* @param mod, game - as in inspect_function.
-	* @brief Returns at once, the files are read by the first draw. Never null.
+	* @brief Returns at once, the files are read by the first draw or figure. Never null.
 	*/
 	using open_preview_function = std::unique_ptr<c_preview_source>(const std::filesystem::path& mod, const std::filesystem::path& game);
 
@@ -171,6 +199,7 @@ namespace rt_meshtool {
 	inspect_function inspect;
 	convert_function convert;
 	open_preview_function open_preview;
+	open_preview_function open_card_preview; // CLI pictures use the converted card's diffuse-only materials
 	open_preview_function open_saved_preview; // model folder, second path unused. draw with empty options
 	preview_function preview;
 }

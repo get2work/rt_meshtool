@@ -131,7 +131,15 @@ TEST(plain_game_preview) {
 	const float blends[3][8] = { { 1.f }, { 1.f }, { 1.f } };
 	std::ofstream(mod / "Blend.buf", std::ios::binary).write(reinterpret_cast<const char*>(blends), sizeof(blends));
 	std::ofstream(mod / "Body.ib", std::ios::binary).write("\0\0\1\0\2\0", 6);
-	const auto picture = open_preview(mod, game)->draw({}, 32, {});
+	const auto source = open_preview(mod, game);
+	s_preview report;
+	std::stop_source stop;
+	stop.request_stop();
+	CHECK(!source->figure({}, stop.get_token(), report) && report.m_problems.empty());
+	CHECK(!source->figure({}, {}, report) && report.m_problems.size() == 1 && report.m_rgba.empty());
+	const auto picture = source->draw({}, 32, {});
+	if (!report.m_problems.empty() && !picture.m_problems.empty())
+		CHECK(report.m_problems.front().m_text == picture.m_problems.front().m_text);
 	CHECK(!picture.m_width && picture.m_problems.size() == 1);
 	if (!picture.m_problems.empty()) {
 		const auto& failure = picture.m_problems.front();

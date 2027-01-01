@@ -65,6 +65,13 @@ namespace rt_meshtool {
 		std::vector<s_problem> m_notes;
 	};
 
+	/*
+	* @param native - optional authored BC7 chains in the same order as pictures.
+	* @brief Adds one full-density level above the legacy atlas if the layout and budget allow it. Leaves UVs and the lower levels unchanged.
+	*/
+	std::optional<s_texture> packed_replacement(const s_packing& packing, std::span<const s_texture* const> pictures, std::span<const s_texture* const> native,
+		uint32_t shift, size_t& budget, std::stop_token cancel);
+
 	using picture_size = std::function<s_pack_source(uint32_t bundle, size_t picture)>;
 
 	s_pack_source limited_size(uint32_t width, uint32_t height); // halved until no side is larger than largest_texture

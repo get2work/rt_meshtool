@@ -5,6 +5,7 @@
 #include <regex>
 
 #include "core/build/guard.h"
+#include "core/sp/sp.h"
 #include "core/version.h"
 
 namespace rt_meshtool {
@@ -19,6 +20,27 @@ namespace rt_meshtool {
 		case folder_state::gone: return warning("This folder is no longer there. Choose it again.");
 		case folder_state::no_access: return error("Windows does not allow writing here. Move the scripts folder, or allow this app in Windows Security under \"Controlled folder access\".");
 		case folder_state::network: return warning("The scripts folder must be on a drive of this PC.");
+		}
+		return {};
+	}
+
+	s_message scripts_message(folder_state state, game_id id) {
+		if (id == game_id::silver_palace) {
+			switch (state) {
+			case folder_state::good: return { message_level::good, "Found. Models are saved in rt_sp\\assets\\models." };
+			case folder_state::wrong: return warning("There is no rt_sp folder in here. Choose the folder that contains it.");
+			case folder_state::no_access: return error("This folder cannot be written to, or it lies inside the game. Choose another scripts folder.");
+			default: break;
+			}
+		}
+		return scripts_message(state);
+	}
+
+	s_message keys_message(key_state state) {
+		switch (state) {
+		case key_state::found: return {};
+		case key_state::missing: return warning("Missing. Converting needs your own archive_keys.txt in the rt_sp folder of the scripts folder.");
+		case key_state::wrong_setting: return warning("The file named in RT_MESHTOOL_SP_KEYS is not there. Correct or remove that variable, then start the app again.");
 		}
 		return {};
 	}
@@ -78,6 +100,27 @@ namespace rt_meshtool {
 		return text;
 	}
 
+	std::string note_text(const s_problem& problem) {
+		auto text = problem.m_text.empty() ? problem.m_detail : problem.m_text;
+		if (text.empty())
+			text = "Something of the mod was left out";
+		if (text.front() >= 'a' && text.front() <= 'z')
+			text.front() = static_cast<char>(text.front() - 'a' + 'A');
+		return sentence(std::move(text));
+	}
+
+	std::string preview_only_text(const s_inspection& found) {
+		if (!found.m_finished.empty())
+			return std::string(sp::finished_text);
+		if (!found.m_preview_only.empty())
+			return "This model can only be previewed: " + sentence(found.m_preview_only);
+		return "Only a single rigged .glb can be converted for Silver Palace. This can only be previewed.";
+	}
+
+	std::string finished_set_text(const s_finished_set& set) {
+		return set.m_name + ", " + size_text(set.m_bytes) + (set.m_replaces.empty() ? "" : ", replaces " + set.m_replaces);
+	}
+
 	static s_message access_message(s_problem problem, const char* fallback) {
 		if (problem.m_text == "File access failed.")
 			problem.m_text.clear();
@@ -104,12 +147,13 @@ namespace rt_meshtool {
 
 	s_message mod_message(unpack_status status) {
 		switch (status) {
-		case unpack_status::password: return warning("This zip has a password. Extract it first, then drop the folder.");
-		case unpack_status::disk_full: return error("Not enough space to extract this zip.");
-		case unpack_status::too_large: return error("This zip is too large to be a mod.");
-		case unpack_status::not_supported: return error("This app cannot extract this kind of zip. Extract it first, then drop the folder.");
-		case unpack_status::no_access: return error("Windows does not allow extracting this zip into the scripts folder.");
-		default: return error("This zip could not be opened. Extract it first, then drop the folder.");
+		case unpack_status::password: return warning("This archive needs a password. Extract it first, then drop the folder.");
+		case unpack_status::parts: return warning("This archive is split into several files. Extract it first, then drop the folder.");
+		case unpack_status::disk_full: return error("Not enough space to extract this archive.");
+		case unpack_status::too_large: return error("This archive is too large to be a mod.");
+		case unpack_status::not_supported: return error("This app cannot extract this kind of archive, or a name in it. Extract it first, then drop the folder.");
+		case unpack_status::no_access: return error("Windows does not allow extracting this archive into the scripts folder.");
+		default: return error("This archive could not be opened. Extract it first, then drop the folder.");
 		}
 	}
 
@@ -133,6 +177,41 @@ namespace rt_meshtool {
 		case problem_kind::internal: return error("The model could not be converted.");
 		default: return mod_message(problem);
 		}
+	}
+
+	s_message convert_message(const s_problem& problem, std::string_view drive, game_id id) {
+		if (id != game_id::silver_palace || problem.m_kind == problem_kind::disk_full || problem.m_text.empty())
+			return convert_message(problem, drive);
+		return error(without_paths(note_text(problem)));
+	}
+
+	std::string presence_text(const sp::s_install_row& row) {
+		if (row.m_folder.empty())
+			return {};
+		switch (row.m_presence) {
+		case sp::presence::absent: return {};
+		case sp::presence::linked: return "Linked in the game folder";
+		case sp::presence::copied: return "Copied to the game folder";
+		case sp::presence::partial: return "Incomplete set in the game folder";
+		case sp::presence::foreign: return "Other files in the game folder";
+		}
+		return {};
+	}
+
+	std::string fit_text(const sp::s_install_row& row) {
+		switch (row.m_fit) {
+		case sp::fit::unchecked: return "Not checked";
+		case sp::fit::matches: return "Up to date";
+		case sp::fit::changed: return "Convert again";
+		case sp::fit::unavailable: return "Cannot check game files";
+		case sp::fit::finished: return "Finished mod: game version unknown";
+		}
+		return {};
+	}
+
+	std::string left_models_text(size_t count) {
+		return (count == 1 ? "A model is" : std::to_string(count) + " models are") + std::string(" still in rt_sp\\models: damaged, in use, with other files beside it, or its place is taken. "
+			"Models belong in rt_sp\\assets\\models now.");
 	}
 
 	std::string removed_text(store_result result) {
@@ -161,6 +240,16 @@ namespace rt_meshtool {
 		return { result.m_changed ? message_level::good : message_level::note, text };
 	}
 
+	s_message library_message(const s_library_result& result, game_id id) {
+		if (id != game_id::silver_palace)
+			return library_message(result);
+		std::string text;
+		for (const auto& problem : result.m_problems)
+			if (!problem.m_text.empty())
+				text += (text.empty() ? "" : " ") + problem.m_text;
+		return { message_level::warning, text };
+	}
+
 	s_message updating_text(std::string_view tag) {
 		return { message_level::note, "Updating to " + std::string(tag) + ".." };
 	}
@@ -185,10 +274,10 @@ namespace rt_meshtool {
 		return "";
 	}
 
-	std::string details_text(const std::vector<s_problem>& problems, std::string_view game) {
+	std::string details_text(const std::vector<s_problem>& problems, std::string_view game, game_id id) {
 		std::string text = "rt_meshtool " + std::string(version());
 		if (!game.empty())
-			text += "\nGenshin " + std::string(game);
+			text += (id == game_id::silver_palace ? "\n" : "\nGenshin ") + std::string(game);
 		for (const auto& problem : problems) {
 			text += "\n" + std::string(problem.m_blocks ? "error: " : "warning: ") + std::string(kind_name(problem.m_kind));
 			if (!problem.m_subject.empty())

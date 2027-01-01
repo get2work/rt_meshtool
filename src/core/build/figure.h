@@ -8,6 +8,7 @@
 
 #include "core/build/prefab.h"
 #include "core/image/bc7.h"
+#include "core/image/card.h"
 #include "core/mod/mod.h"
 
 // the picture of a model in the list and in the preview, from the game's meshes and the mod's
@@ -19,8 +20,11 @@ namespace rt_meshtool {
 			std::vector<uint32_t> m_indices;
 			uint32_t m_bundle = 0;               // of the game's diffuse texture, 0: none
 			const s_image* m_picture = nullptr;  // set before drawing. null: grey
+			std::optional<s_surface> m_surface;  // nothing: closed
+			std::optional<uint32_t> m_normal_bundle; // live preview only
 		};
 		std::vector<s_piece> m_pieces;
+		std::vector<std::array<float, 4>> m_arms; // preview only: shoulder x, y, weight, radians from outward horizontal
 	};
 
 	/*

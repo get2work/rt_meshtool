@@ -5,6 +5,7 @@
 #include "app/resource.h"
 
 resource_icon ICON "assets/rt_meshtool.ico"
+resource_brand RCDATA "assets/rt_meshtool.png"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION RT_MESHTOOL_NUMBERS,0

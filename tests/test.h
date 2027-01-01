@@ -19,7 +19,7 @@ void check(bool passed, const char* expression, const char* file, int line);
 
 /*
 * @brief For tests that need the game or a mod.
-* @param variable - RT_MESHTOOL_GAME, RT_MESHTOOL_MODS or RT_MESHTOOL_VECTORS.
+* @param variable - RT_MESHTOOL_GAME, RT_MESHTOOL_MODS or RT_MESHTOOL_VECTORS, for Silver Palace RT_MESHTOOL_SP_GAME, RT_MESHTOOL_SP_VECTORS or RT_MESHTOOL_SP_PACKS.
 * @return The path in it. Nothing if it is not set: the test then ends, and the output says that it was skipped.
 */
 std::optional<std::filesystem::path> path_from_environment(const char* variable);

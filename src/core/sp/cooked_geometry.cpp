@@ -2,19 +2,22 @@
 #include "core/sp/cooked_geometry.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <iterator>
 #include <cmath>
+#include <numeric>
 #include <set>
 
 #include "core/build/guard.h"
 #include "core/mod/ini.h"
 #include "core/mod/mod_files.h"
+#include "core/sp/model_math.h"
 
 namespace rt_meshtool::sp {
 	namespace {
 		using point = std::array<float, 3>;
-		constexpr uint64_t most_bytes = 64ull << 20;
-		constexpr uint32_t most_vertices = 512 << 10, most_triangles = 512 << 10;
+		constexpr uint64_t most_bytes = 256ull << 20; // five levels of a finely made body take more than 100 MB
+		constexpr uint32_t most_vertices = 512 << 10, most_triangles = 512 << 10, most_influences = 12;
 
 		void check_stop(std::stop_token cancel) {
 			if (cancel.stop_requested())
@@ -144,7 +147,7 @@ namespace rt_meshtool::sp {
 			supported(!class_stripped(in), "stripped mesh data is not supported");
 		}
 
-		uint32_t materials(c_reader& in, const s_zen_package& package, s_rig* rig) {
+		uint32_t materials(c_reader& in, const s_zen_package& package, s_rig* rig, std::vector<int32_t>* objects) {
 			strip_flags(in);
 			for (int i = 0; i < 7; ++i) {
 				const auto value = in.read<double>();
@@ -156,7 +159,9 @@ namespace rt_meshtool::sp {
 			if (rig)
 				rig->m_slots.reserve(count);
 			for (uint32_t i = 0; i < count; ++i) {
-				in.skip(4); // material import, never followed
+				const auto object = in.read<int32_t>();
+				if (objects)
+					objects->push_back(object);
 				const auto slot = name(in, package);
 				if (rig)
 					rig->m_slots.push_back(rig_name(slot, package, used));
@@ -168,7 +173,7 @@ namespace rt_meshtool::sp {
 			return count;
 		}
 
-		uint32_t skeleton(c_reader& in, const s_zen_package& package, s_rig* rig) {
+		uint32_t skeleton(c_reader& in, const s_zen_package& package, s_rig* rig, byte_view& pose) {
 			const auto count = in.read<uint32_t>();
 			supported(count && count <= 4096, "unsupported reference bone count");
 			std::vector<s_fname> names(count);
@@ -183,8 +188,10 @@ namespace rt_meshtool::sp {
 					rig->m_bones.push_back({ rig_name(names[i], package, used), parent });
 			}
 			valid(in.read<uint32_t>() == count, "invalid reference pose count");
+			auto start = in;
 			for (uint32_t i = 0; i < count * 10; ++i)
 				valid(std::isfinite(in.read<double>()), "nonfinite reference pose");
+			pose = start.view(count * 10 * sizeof(double));
 			valid(in.read<uint32_t>() == count, "invalid bone map size");
 			for (uint32_t i = 0; i < count; ++i) {
 				const auto key = name(in, package);
@@ -195,16 +202,84 @@ namespace rt_meshtool::sp {
 			return count;
 		}
 
-		uint32_t bone_list(c_reader& in, uint32_t bones) {
+		struct s_arms {
+			std::vector<uint8_t> m_sides; // 0: fixed, 1: left, 2: right
+			std::array<float, 4> m_rest[3]{};
+		};
+
+		// Only the verified hierarchy from read_zen. An unsupported pose must not reject the mesh.
+		s_arms preview_arms(const s_rig& rig, byte_view pose) {
+			const auto& bones = rig.m_bones;
+			using transform = std::array<double, 10>;
+			if (bones.size() * sizeof(transform) != pose.size())
+				return {};
+			s_arms result;
+			result.m_sides.resize(bones.size());
+			for (uint8_t side = 1; side <= 2; ++side) {
+				const std::string suffix = side == 1 ? "_l" : "_r";
+				const auto upper = "upperarm" + suffix, lower = "lowerarm" + suffix;
+				const auto hand = std::ranges::find(bones, "hand" + suffix, &s_bone::m_name);
+				if (hand == bones.end())
+					return {};
+				std::vector<size_t> chain;
+				for (auto i = static_cast<int32_t>(hand - bones.begin()); i >= 0; i = bones[static_cast<size_t>(i)].m_parent)
+					chain.push_back(static_cast<size_t>(i));
+
+				s_affine world;
+				std::optional<vec3> shoulder, elbow;
+				for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+					const auto i = *it;
+					const auto p = c_reader(pose, i * sizeof(transform)).read<transform>();
+					const auto norm = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3];
+					if (std::abs(norm - 1) > .001 || p[7] <= 0 || p[8] <= 0 || p[9] <= 0)
+						return {};
+					s_affine local{ turned_by({ p[0], p[1], p[2], p[3] }), { p[4], p[5], p[6] } };
+					for (auto& row : local.m_linear)
+						for (size_t c = 0; c < 3; ++c)
+							row[c] *= p[7 + c];
+					world = world * local;
+					for (const auto value : world.m_move)
+						if (!std::isfinite(value) || std::abs(value) > 1000000)
+							return {};
+					if (bones[i].m_name == upper) {
+						shoulder = world.m_move;
+						result.m_sides[i] = side;
+					} else if (shoulder && bones[i].m_name == lower)
+						elbow = world.m_move;
+				}
+				if (!shoulder || !elbow || dot(*elbow - *shoulder, world.m_move - *elbow) <= 0)
+					return {};
+				const auto arm = world.m_move - *shoulder;
+				const auto x = (*shoulder)[0];
+				const auto out = x > 0 ? arm[0] : -arm[0];
+				if (std::abs(x) < 1e-6 || out < 0 || std::hypot(out, arm[2]) < 1e-6)
+					return {};
+				result.m_rest[side] = { static_cast<float>(x / 100), static_cast<float>((*shoulder)[2] / 100), 0, static_cast<float>(std::atan2(arm[2], out)) };
+			}
+			if ((result.m_rest[1][0] > 0) == (result.m_rest[2][0] > 0))
+				return {};
+			for (size_t i = 1; i < bones.size(); ++i) {
+				const auto parent = result.m_sides[static_cast<size_t>(bones[i].m_parent)];
+				if (parent && result.m_sides[i])
+					return {}; // one arm below the other
+				if (parent)
+					result.m_sides[i] = parent;
+			}
+			return result;
+		}
+
+		byte_view bone_list(c_reader& in, uint32_t bones) {
 			const auto count = in.read<uint32_t>();
 			valid(count && count <= bones, "invalid LOD bone count");
+			auto start = in;
 			for (uint32_t i = 0; i < count; ++i)
 				valid(in.read<uint16_t>() < bones, "invalid LOD bone reference");
-			return count;
+			return start.view(count * sizeof(uint16_t));
 		}
 
 		struct s_section {
-			uint32_t m_first, m_vertices, m_triangles, m_bones;
+			uint32_t m_first, m_vertices, m_triangles, m_slot;
+			byte_view m_palette;
 		};
 
 		struct s_lod {
@@ -222,7 +297,8 @@ namespace rt_meshtool::sp {
 			for (uint32_t i = 0; i < count; ++i) {
 				check_stop(cancel);
 				const bool stripped = class_stripped(in);
-				valid(in.read<uint16_t>() < slots && in.read<uint32_t>() == 3 * lod.m_triangles, "invalid mesh section start");
+				const uint32_t slot = in.read<uint16_t>();
+				valid(slot < slots && in.read<uint32_t>() == 3 * lod.m_triangles, "invalid mesh section start");
 				const auto triangles = in.read<uint32_t>();
 				flag(in); // recompute tangents
 				valid(in.read<uint8_t>() <= 4, "invalid tangent mask channel");
@@ -235,7 +311,7 @@ namespace rt_meshtool::sp {
 				supported(vertices >= 3 && vertices <= most_vertices - lod.m_vertices && triangles && triangles <= most_triangles - lod.m_triangles,
 					"skeletal mesh exceeds preview limits or has an empty section");
 				const auto influences = in.read<uint32_t>();
-				supported(mapped <= 256 && influences && influences <= 4, "unsupported skin influence layout");
+				supported(mapped.size() / sizeof(uint16_t) <= 256 && influences && influences <= most_influences, "unsupported skin influence layout");
 				supported(in.read<int16_t>() == -1, "cloth sections are not supported");
 				in.skip(16); // clothing asset GUID
 				supported(in.read<int32_t>() == -1, "cloth LODs are not supported");
@@ -247,7 +323,7 @@ namespace rt_meshtool::sp {
 					in.skip(vertices * 8);
 				}
 				supported(!flag(in), "disabled mesh sections are not supported");
-				lod.m_sections.push_back({ lod.m_vertices, vertices, triangles, mapped });
+				lod.m_sections.push_back({ lod.m_vertices, vertices, triangles, slot, mapped });
 				lod.m_vertices += vertices;
 				lod.m_triangles += triangles;
 			}
@@ -268,13 +344,16 @@ namespace rt_meshtool::sp {
 			return std::ldexp(static_cast<float>(bits & 0x8000 ? -significand : significand), exponent ? exponent - 25 : -24);
 		}
 
-		point normal(c_reader& tangents) {
+		// any_length: the graphics card does not care either, and not every tool writes them as the engine does
+		point normal(c_reader& tangents, bool any_length) {
 			tangents.skip(4); // packed tangent X precedes tangent Z
 			const auto x = tangents.read<int8_t>(), y = tangents.read<int8_t>(), z = tangents.read<int8_t>();
 			tangents.skip(1);
 			const auto length = std::sqrt(static_cast<float>(x * x + y * y + z * z));
 			// Packed normals can exceed 129 before normalization (observed squared length 16685).
-			valid(length >= 125 && length <= 129.25f, "invalid skeletal mesh normal");
+			if (any_length && length < 1)
+				return { 0, 1, 0 };
+			valid(any_length || (length >= 125 && length <= 129.25f), "invalid skeletal mesh normal");
 			return { x / length, z / length, y / length };
 		}
 
@@ -287,7 +366,8 @@ namespace rt_meshtool::sp {
 			return u[1] * v[2] != u[2] * v[1] || u[0] * v[2] != u[2] * v[0] || u[0] * v[1] != u[1] * v[0];
 		}
 
-		std::vector<s_figure_shape> geometry(c_reader& in, const s_lod& lod, std::stop_token cancel) {
+		// hidden: for a mod that is only looked at, gets which sections have no area at all. null: everything has to be as the engine writes it
+		std::vector<s_figure_shape> geometry(c_reader& in, const s_lod& lod, std::stop_token cancel, std::vector<bool>* hidden) {
 			strip_flags(in);
 			const auto width = in.read<uint8_t>();
 			supported(width == 2 || width == 4, "unsupported index width");
@@ -318,7 +398,7 @@ namespace rt_meshtool::sp {
 						valid(std::isfinite(value) && std::abs(value) <= 1000000, "invalid skeletal mesh position");
 					// Reference positions are already in mesh space. This character convention faces +Y, with +Z up.
 					shape.m_positions.push_back({ p[0] / 100, p[2] / 100, p[1] / 100 });
-					shape.m_normals.push_back(normal(tangents));
+					shape.m_normals.push_back(normal(tangents, hidden != nullptr));
 					for (uint32_t channel = 0; channel < channels; ++channel) {
 						std::array<float, 2> uv;
 						for (float& value : uv) {
@@ -344,27 +424,62 @@ namespace rt_meshtool::sp {
 					faces.insert(faces.end(), { face[0], face[1], face[2] });
 					visible |= drawable(shape.m_positions[face[0]], shape.m_positions[face[1]], shape.m_positions[face[2]]);
 				}
-				valid(visible, "mesh section has no drawable triangles");
+				valid(visible || hidden, "mesh section has no drawable triangles");
+				if (hidden)
+					hidden->push_back(!visible);
 			}
 			return shapes;
 		}
 
-		void skin(c_reader& in, const s_lod& lod, bool colors, std::stop_token cancel) {
+		void skin(c_reader& in, const s_lod& lod, bool colors, std::stop_token cancel, const std::vector<bool>* hidden,
+			const s_arms& arms, std::vector<s_figure_shape>& shapes) {
 			strip_flags(in);
-			supported(!flag(in) && in.read<uint32_t>() == 4, "expected four fixed skin weights per vertex");
-			valid(in.read<uint32_t>() == 4 * lod.m_vertices && in.read<uint32_t>() == lod.m_vertices, "invalid skin weight count");
+			const bool variable = flag(in);
+			const auto influences = in.read<uint32_t>();
+			supported(!variable && influences && influences <= most_influences, "expected a fixed number of skin weights per vertex");
+			valid(in.read<uint32_t>() == influences * lod.m_vertices && in.read<uint32_t>() == lod.m_vertices, "invalid skin weight count");
 			supported(!flag(in) && !flag(in), "expected byte bone indices and weights");
-			c_reader weights(bulk(in, 1, 8 * lod.m_vertices));
-			for (const auto& section : lod.m_sections) {
+			c_reader weights(bulk(in, 1, 2 * influences * lod.m_vertices));
+			for (size_t s = 0; s < lod.m_sections.size(); ++s) {
+				const auto& section = lod.m_sections[s];
+				const auto count = section.m_palette.size() / sizeof(uint16_t);
+				auto& vertices = shapes[s].m_arms;
+				bool pose = !arms.m_sides.empty() && !(hidden && (*hidden)[s]);
+				uint8_t sides[256]{};
+				if (pose) {
+					c_reader palette(section.m_palette);
+					for (size_t i = 0; i < count; ++i)
+						sides[i] = arms.m_sides[palette.read<uint16_t>()];
+				}
 				for (uint32_t i = 0; i < section.m_vertices; ++i) {
 					if (i % 4096 == 0)
 						check_stop(cancel);
-					for (const auto index : weights.view(4))
-						valid(index < section.m_bones, "invalid skin bone index");
-					const auto w = weights.view(4);
-					valid(w[0] + w[1] + w[2] + w[3] == 255, "invalid skin weight sum");
+					const auto indices = weights.view(influences);
+					for (const auto index : indices)
+						valid(index < count, "invalid skin bone index");
+					const auto w = weights.view(influences);
+					valid(std::accumulate(w.begin(), w.end(), 0) == 255, "invalid skin weight sum");
+					if (!pose)
+						continue;
+					int total[3]{};
+					for (size_t k = 0; k < influences; ++k)
+						total[sides[indices[k]]] += w[k];
+					if (total[1] && total[2]) { // a single pivot cannot turn about both shoulders
+						vertices.clear();
+						pose = false;
+						continue;
+					}
+					if (!total[1] && !total[2])
+						continue;
+					const auto side = total[1] ? 1 : 2;
+					if (vertices.empty())
+						vertices.resize(section.m_vertices);
+					vertices[i] = arms.m_rest[side];
+					vertices[i][2] = static_cast<float>(total[side]) / 255.f;
 				}
 			}
+			if (hidden) // for a picture what follows the weights does not count, a face for example has its expressions there
+				return;
 			strip_flags(in);
 			valid(!in.read<uint32_t>(), "unexpected skin lookup");
 			bulk(in, 4, 0);
@@ -382,9 +497,10 @@ namespace rt_meshtool::sp {
 		struct s_mesh_header {
 			bool m_colors;
 			uint32_t m_slots, m_bones, m_lods;
+			byte_view m_pose;
 		};
 
-		s_mesh_header mesh_header(c_reader& in, const s_zen_package& package, s_rig* rig) {
+		s_mesh_header mesh_header(c_reader& in, const s_zen_package& package, s_rig* rig, std::vector<int32_t>* objects = nullptr) {
 			supported(package.m_package_flags == 0x80000200 && !package.m_external_bulk && package.m_skeletal_ranges.size() == 1,
 				"expected one self-contained tagged skeletal mesh");
 			versions(in.view(package.m_header_size));
@@ -392,19 +508,20 @@ namespace rt_meshtool::sp {
 			in.skip(offset);
 			in = c_reader(in.view(size));
 			const bool colors = properties(in, package);
-			const auto slots = materials(in, package, rig);
-			const auto bones = skeleton(in, package, rig);
+			const auto slots = materials(in, package, rig, objects);
+			byte_view pose;
+			const auto bones = skeleton(in, package, rig, pose);
 			supported(flag(in), "expected cooked skeletal render data");
 			const auto count = in.read<uint32_t>();
 			supported(count && count <= 8, "unsupported skeletal mesh LOD count");
-			return { colors, slots, bones, count };
+			return { colors, slots, bones, count, pose };
 		}
 
-		std::vector<s_figure_shape> preview(byte_view bytes, std::stop_token cancel) {
-			const auto package = read_zen(bytes, true);
+		std::vector<s_figure_shape> preview(byte_view bytes, const s_zen_package& package, std::stop_token cancel, std::vector<uint32_t>* used,
+			std::vector<int32_t>* objects = nullptr, std::vector<bool>* hidden = nullptr) {
 			check_stop(cancel);
 			c_reader in(bytes);
-			const auto [colors, slots, bones, count] = mesh_header(in, package, nullptr);
+			const auto [colors, slots, bones, count, pose] = mesh_header(in, package, nullptr, objects);
 			std::vector<s_figure_shape> result;
 			for (uint32_t i = 0; i < count; ++i) {
 				const auto lod = sections(in, slots, bones, cancel);
@@ -412,13 +529,27 @@ namespace rt_meshtool::sp {
 				valid(length && length <= in.left(), "invalid LOD buffer size");
 				c_reader stream(in.view(length));
 				if (!i) {
-					result = geometry(stream, lod, cancel);
-					skin(stream, lod, colors, cancel);
+					result = geometry(stream, lod, cancel, hidden);
+					skin(stream, lod, colors, cancel, hidden, preview_arms(package.m_rig, pose), result);
+					if (used)
+						for (const auto& section : lod.m_sections)
+							used->push_back(section.m_slot);
 				}
 			}
 			// Later streams and post-LOD resources are not needed to preview LOD0.
 			check_stop(cancel);
 			return result;
+		}
+	}
+
+	template <typename fn>
+	static auto as_damaged(const fn& read) {
+		try {
+			return read();
+		} catch (const c_data_error& failure) {
+			if (failure.kind() == problem_kind::game_unreadable)
+				refuse_data("truncated or invalid Zen skeletal mesh", problem_kind::file_damaged);
+			throw;
 		}
 	}
 
@@ -444,19 +575,43 @@ namespace rt_meshtool::sp {
 		s_problem problem;
 		const auto data = mod_files::read(file.root_path(), file.relative_path(), most_bytes, problem);
 		if (!data)
-			refuse_data("cannot read a regular cooked mesh file of at most 64 MB", problem.m_kind);
+			refuse_data("cannot read a regular cooked mesh file of at most 256 MB", problem.m_kind);
 		return read_cooked_geometry(*data, cancel);
 	}
 
-	std::vector<s_figure_shape> read_cooked_geometry(byte_view bytes, std::stop_token cancel) {
+	std::vector<s_figure_shape> read_cooked_geometry(byte_view bytes, std::stop_token cancel, std::vector<uint32_t>* slots) {
 		check_stop(cancel);
-		supported(bytes.size() <= most_bytes, "cooked mesh exceeds the 64 MB preview limit");
-		try {
-			return preview(bytes, cancel);
-		} catch (const c_data_error& failure) {
-			if (failure.kind() == problem_kind::game_unreadable)
-				refuse_data("truncated or invalid Zen skeletal mesh", problem_kind::file_damaged);
-			throw;
-		}
+		supported(bytes.size() <= most_bytes, "cooked mesh exceeds the 256 MB preview limit");
+		return as_damaged([&] { return preview(bytes, read_zen(bytes, true), cancel, slots); });
+	}
+
+	s_cooked_model read_cooked_model(byte_view bytes, std::stop_token cancel) {
+		check_stop(cancel);
+		supported(bytes.size() <= most_bytes, "cooked mesh exceeds the 256 MB preview limit");
+		return as_damaged([&] {
+			const auto package = read_zen(bytes, true);
+			std::vector<uint32_t> slots;
+			std::vector<int32_t> objects;
+			std::vector<bool> hidden;
+			auto shapes = preview(bytes, package, cancel, &slots, &objects, &hidden);
+			const auto summary = c_reader(bytes).read<s_zen_summary>();
+			s_cooked_model result;
+			for (size_t i = 0; i < shapes.size(); ++i) {
+				if (hidden[i]) {
+					++result.m_hidden;
+					continue;
+				}
+				std::string material;
+				const int64_t object = objects.at(slots[i]);
+				if (const auto place = static_cast<uint64_t>(-(object + 1)); object < 0 && place < (summary.m_exports - summary.m_imports) / sizeof(uint64_t)) {
+					const auto import = c_reader(bytes, summary.m_imports + sizeof(uint64_t) * place).read<uint64_t>();
+					if (import >> 62 == 2) // of another package, read_zen has checked its number
+						material = package.m_imports.at(import >> 32 & 0x3fffffff);
+				}
+				result.m_shapes.push_back(std::move(shapes[i]));
+				result.m_materials.push_back(std::move(material));
+			}
+			return result;
+		});
 	}
 }

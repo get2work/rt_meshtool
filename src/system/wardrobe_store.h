@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -21,6 +22,11 @@ namespace rt_meshtool {
 		void* m_mutex = nullptr;
 		void* m_folder = nullptr;
 	};
+
+	/*
+	* @brief Waits for another program that is writing models. False: it did not end in time, or this was cancelled.
+	*/
+	bool wait_for_lock(std::optional<c_library_lock>& lock, const std::filesystem::path& models, std::chrono::milliseconds patience, std::stop_token cancel);
 
 	// missing catalog: no reservations. unreadable or invalid catalog: cannot safely choose a destination
 	std::optional<s_wardrobe_catalog> model_wardrobes(const std::filesystem::path& models);

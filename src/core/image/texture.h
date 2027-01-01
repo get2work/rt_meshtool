@@ -11,9 +11,12 @@
 #include "core/image/bc7.h"
 
 namespace rt_meshtool {
+	// only for an unmodified decode of the first level. incomplete chains stay on the pixel path
+	std::shared_ptr<const s_bc_chain> make_bc_chain(uint32_t format, const s_image& picture, std::span<const uint8_t> blocks);
+
 	// bc7, as the game stores its textures
 	struct s_texture {
-		uint32_t m_width = 0; // of the first level. both sides are powers of two
+		uint32_t m_width = 0; // of the first level. powers of two except for native BC7 chains
 		uint32_t m_height = 0;
 		bool m_srgb = false;
 		std::vector<std::vector<uint8_t>> m_levels; // largest first: all down to 1 x 1, or only the first
@@ -36,9 +39,24 @@ namespace rt_meshtool {
 	inline constexpr uint32_t largest_texture_side = 8192;
 
 	/*
+	* @return All authored BC7 levels unchanged, including non-power-of-two sizes, or empty if the chain is incomplete,
+	* exceeds 8192 per side or 32 MiB, is not block-aligned at the top, or needs colour conversion.
+	*/
+	std::optional<s_texture> read_native_bc7(std::span<const uint8_t> file, bool srgb);
+
+	/*
 	* @return The first level as pixels, for a picture of the model: decoded and halved until no side is larger than most_side. Empty: not readable.
 	*/
 	std::optional<s_image> read_dds_picture(std::span<const uint8_t> file, bool srgb, uint32_t most_side);
+
+	/*
+	* @param budget - bytes of compressed blocks, including all smaller levels.
+	* @return The largest authored diffuse mip above 512 that fits, with its complete tail. Empty if the pixel path is needed.
+	*/
+	std::shared_ptr<const s_bc_chain> read_dds_detail(std::span<const uint8_t> file, size_t budget);
+
+	// linear DDS only, the first authored mip that fits or the bounded original for validation before filtering
+	std::optional<s_image> read_dds_normal(std::span<const uint8_t> file, uint32_t most_side);
 
 	/*
 	* @param srgb - as in read_dds.

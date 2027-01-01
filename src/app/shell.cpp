@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "system/files.h"
+#include "system/scripts_folder.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -33,10 +34,10 @@ std::filesystem::path browse_folder(HWND owner, const wchar_t* title) {
 }
 
 std::filesystem::path browse_mod_file(HWND owner, bool silver_palace) {
-	static constexpr COMDLG_FILTERSPEC zip{ L"Zip files", L"*.zip" };
-	static constexpr COMDLG_FILTERSPEC assets{ L"Silver Palace packages, geometry and archives", L"*.uasset;*.glb;*.fbx;*.zip" };
-	return silver_palace ? browse(owner, L"Choose a cooked Zen package, GLB, FBX or ZIP", FOS_FILEMUSTEXIST, &assets)
-		: browse(owner, L"Choose the .zip of the mod", FOS_FILEMUSTEXIST, &zip);
+	static constexpr COMDLG_FILTERSPEC archives{ L"Archives (zip, 7z, rar)", L"*.zip;*.7z;*.rar" };
+	static constexpr COMDLG_FILTERSPEC assets{ L"Silver Palace models and mods", L"*.glb;*.fbx;*.uasset;*.utoc;*.zip;*.7z;*.rar" };
+	return silver_palace ? browse(owner, L"Choose a Silver Palace model, archive or finished set (.utoc)", FOS_FILEMUSTEXIST, &assets)
+		: browse(owner, L"Choose the .zip, .7z or .rar of the mod", FOS_FILEMUSTEXIST, &archives);
 }
 
 std::vector<std::filesystem::path> dropped_paths(HDROP drop) {
@@ -73,6 +74,11 @@ bool copy_text(HWND owner, std::string_view text) {
 	}
 	GlobalFree(memory);
 	return false;
+}
+
+void open_folder(HWND owner, const std::filesystem::path& folder) {
+	if (rt_meshtool::check_directory(folder) == rt_meshtool::folder_state::good)
+		ShellExecuteW(owner, L"explore", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 bool runs_as_administrator() {

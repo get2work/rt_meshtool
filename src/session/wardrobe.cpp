@@ -77,6 +77,42 @@ namespace rt_meshtool {
 			return preset.has_context("honor") || (!preset.m_options.empty() && wardrobe_context(preset.m_options.front()) == "honor");
 		}
 
+		constexpr const char* contexts[]{ "everyday", "combat", "swimming", "honor" };
+
+		int preset_state(const s_preset_choice& preset) {
+			for (size_t i = 0; i < std::size(contexts); ++i)
+				if (preset.has_context(contexts[i]))
+					return static_cast<int>(i);
+			return -1;
+		}
+
+		const s_preset_choice* starting_preset(const s_wardrobe_plan& plan, std::string_view member) {
+			const auto normal = plan.m_defaults.find("everyday");
+			const bool transforms = !wardrobe_transformation(plan.m_character_id).empty();
+			const s_preset_choice* first = nullptr;
+			const s_preset_choice* everyday = nullptr;
+			for (const auto& choice : plan.m_presets) {
+				if (!is_id(choice.m_id) || std::ranges::count(plan.m_presets, choice.m_id, &s_preset_choice::m_id) != 1 ||
+					!valid_wardrobe_options(choice.m_options) || preset_state(choice) < 0 || (!transforms && needs_transformation(choice)))
+					continue;
+				if (!member.empty()) {
+					if (choice.m_id == member)
+						return &choice;
+					continue;
+				}
+				if (!first || (!first->m_selected && choice.m_selected))
+					first = &choice;
+				if (!choice.has_context("everyday"))
+					continue;
+				const bool pinned = normal != plan.m_defaults.end() && normal->second == choice.m_id;
+				if (pinned && choice.m_selected)
+					return &choice;
+				if (!everyday || (!everyday->m_selected && (choice.m_selected || pinned)))
+					everyday = &choice;
+			}
+			return everyday ? everyday : first;
+		}
+
 		bool name_taken(const s_wardrobe_plan& plan, const s_preset_choice& choice, bool selected_only = false) {
 			const auto name = from_utf8(choice.m_name);
 			for (const auto& other : plan.m_presets) {
@@ -226,6 +262,7 @@ namespace rt_meshtool {
 			m_form.m_name = std::move(m_edit->m_before.m_name);
 			m_form.m_preset_name = std::move(m_edit->m_before.m_preset_name);
 			m_form.m_options = std::move(m_edit->m_before.m_options);
+			m_form.m_wardrobe_state = m_edit->m_before.m_wardrobe_state;
 		}
 		m_edit.reset();
 		m_status.m_editing_preset.clear();
@@ -260,7 +297,22 @@ namespace rt_meshtool {
 						plan.m_id != link.m_group || plan.m_character_id != published->m_character_id || plan.m_outfit_id != published->m_outfit_id ||
 						ref.m_name != manifest.m_name || ref.m_model != folder)
 						return failed(m_status, "This draft does not match the published wardrobe. Check the saved draft and reopen the mod.");
+					std::string_view member;
+					if (!link.m_member.empty()) {
+						const auto selected = std::ranges::find_if(wardrobe.m_presets, [&](const auto& item) {
+							return model->m_folder.parent_path() / item.m_model == link.m_member;
+						});
+						if (selected == wardrobe.m_presets.end() ||
+							std::ranges::find(published->m_presets, selected->m_id, &s_preset_choice::m_id) == published->m_presets.end())
+							return failed(m_status, "The selected model changed. Refresh the list and try again.");
+						member = selected->m_id;
+					}
+					const auto* choice = starting_preset(plan, member);
+					if (!choice)
+						return failed(m_status, "No matching preset is available in this draft. Check the wardrobe before editing.");
 					reset_message(m_status);
+					m_form.m_options.assign(choice->m_options.begin(), choice->m_options.end());
+					m_form.m_wardrobe_state = preset_state(*choice);
 					m_status.m_editing_group = true;
 					return;
 				}
@@ -283,6 +335,10 @@ namespace rt_meshtool {
 		m_status.m_editing_model = model->m_folder;
 		m_form.m_options = std::move(*options);
 		m_form.m_name = manifest.m_name;
+		if (m_status.m_wardrobe_available && !m_form.m_options.empty()) {
+			const auto context = wardrobe_context(static_cast<uint32_t>(m_form.m_options.front()));
+			m_form.m_wardrobe_state = context == "swimming" ? 2 : context == "honor" ? 3 : 0;
+		}
 	}
 
 	void c_session::wardrobe_action(action kind, int index) {
@@ -410,7 +466,8 @@ namespace rt_meshtool {
 			return failed(m_status, "Transformation is unavailable for this character. Uncheck Export or remove this preset.");
 		if (preview) {
 			const auto& choice = presets[index];
-			if (!valid_wardrobe_options(choice.m_options))
+			const int state = preset_state(choice);
+			if (state < 0 || !valid_wardrobe_options(choice.m_options))
 				return failed(m_status, "This preset has invalid options.");
 			if (kind == action::preset_edit) {
 				if (!is_id(choice.m_id) || std::ranges::count(presets, choice.m_id, &s_preset_choice::m_id) != 1)
@@ -419,6 +476,7 @@ namespace rt_meshtool {
 				m_status.m_editing_preset = choice.m_id;
 			}
 			m_form.m_options.assign(choice.m_options.begin(), choice.m_options.end());
+			m_form.m_wardrobe_state = state;
 			m_form.m_preset_name = choice.m_name;
 			return;
 		}
@@ -437,8 +495,15 @@ namespace rt_meshtool {
 		const auto suggested = wardrobe_context(choice.m_options.front());
 		if (!transformation && suggested == "honor")
 			return failed(m_status, "Transformation is unavailable for this character. Choose a Normal or Swimming look instead.");
-		if (!editing)
-			choice.m_contexts.push_back(suggested);
+		if (!editing) {
+			const int state = m_form.m_wardrobe_state;
+			// Restored tabs can use a source slot normally suggested for another context.
+			const bool assigned = state >= 0 && static_cast<size_t>(state) < std::size(contexts) && (state != 3 || transformation) &&
+				(m_status.m_editing_group || std::ranges::any_of(presets, [&](const auto& preset) {
+					return preset.has_context(contexts[state]) && !preset.m_options.empty() && preset.m_options.front() == choice.m_options.front();
+				}));
+			choice.m_contexts.push_back(assigned || (state == 1 && suggested == "everyday") ? contexts[state] : suggested);
+		}
 		if (name_taken(plan, choice))
 			return failed(m_status, "A preset in this context already has that name. Update it or choose another name.");
 		if (editing) {

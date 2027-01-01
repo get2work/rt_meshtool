@@ -23,42 +23,6 @@ namespace rt_meshtool::sp {
 		constexpr size_t max_names = 262144;
 		constexpr size_t max_exports = 65536;
 
-		struct s_mapped_name {
-			uint32_t m_index;
-			uint32_t m_number;
-		};
-
-		struct s_summary {
-			uint32_t m_versioned;
-			uint32_t m_header;
-			s_mapped_name m_name;
-			uint32_t m_flags;
-			uint32_t m_cooked_header;
-			uint32_t m_hashes;
-			uint32_t m_imports;
-			uint32_t m_exports;
-			uint32_t m_commands;
-			uint32_t m_dependencies;
-			uint32_t m_entries;
-			uint32_t m_packages;
-		};
-		static_assert(sizeof(s_summary) == 52);
-
-		struct s_export {
-			uint64_t m_offset;
-			uint64_t m_size;
-			s_mapped_name m_name;
-			uint64_t m_outer;
-			uint64_t m_class;
-			uint64_t m_super;
-			uint64_t m_template;
-			uint64_t m_hash;
-			uint32_t m_flags;
-			uint8_t m_filter;
-			uint8_t m_padding[3];
-		};
-		static_assert(sizeof(s_export) == 72);
-
 		struct s_names {
 			byte_view m_lengths;
 			byte_view m_text;
@@ -154,7 +118,7 @@ namespace rt_meshtool::sp {
 		}
 	}
 
-	static void check_dependencies(byte_view header, const s_summary& summary, size_t exports, size_t imports) {
+	static void check_dependencies(byte_view header, const s_zen_summary& summary, size_t exports, size_t imports) {
 		const size_t count = rows(summary.m_entries, summary.m_packages, 4);
 		c_reader bundles(header, summary.m_dependencies);
 		size_t used = 0;
@@ -173,7 +137,7 @@ namespace rt_meshtool::sp {
 		}
 	}
 
-	static void check_commands(byte_view header, const s_summary& summary, size_t exports) {
+	static void check_commands(byte_view header, const s_zen_summary& summary, size_t exports) {
 		std::vector<uint8_t> next(exports);
 		c_reader commands(header, summary.m_commands);
 		for (size_t i = 0; i < exports * 2; ++i) {
@@ -234,13 +198,13 @@ namespace rt_meshtool::sp {
 	}
 
 	s_zen_package read_zen(byte_view bytes, bool keep_layout) {
-		const auto summary = c_reader(bytes).read<s_summary>();
+		const auto summary = c_reader(bytes).read<s_zen_summary>();
 		require_data(summary.m_versioned <= 1 && (summary.m_flags & cooked) && summary.m_cooked_header, "not a cooked Zen package");
 		require_data(summary.m_header <= bytes.size() && summary.m_header <= max_header && summary.m_hashes >= sizeof(summary) &&
 			summary.m_packages <= summary.m_header, "invalid Zen header size");
 		const auto hashes = rows(summary.m_hashes, summary.m_imports, 8);
 		const auto imports = rows(summary.m_imports, summary.m_exports, 8);
-		const auto exports = rows(summary.m_exports, summary.m_commands, sizeof(s_export));
+		const auto exports = rows(summary.m_exports, summary.m_commands, sizeof(s_zen_export));
 		require_data(exports <= max_exports && rows(summary.m_commands, summary.m_dependencies, 16) == exports &&
 			rows(summary.m_dependencies, summary.m_entries, 20) == exports && summary.m_entries <= summary.m_packages, "inconsistent Zen bundles");
 
@@ -272,7 +236,7 @@ namespace rt_meshtool::sp {
 		for (size_t i = 0; i < imports; ++i)
 			check_object(objects.read<uint64_t>(), 0, packages.count(), hashes);
 		for (size_t i = 0; i < exports; ++i) {
-			const auto entry = objects.read<s_export>();
+			const auto entry = objects.read<s_zen_export>();
 			require_data(entry.m_offset <= payload && entry.m_size <= payload - entry.m_offset, "Zen export goes past the package");
 			require_data(entry.m_name.m_index < names.count() && entry.m_filter <= 2, "invalid Zen export");
 			for (const auto index : { entry.m_outer, entry.m_class, entry.m_super, entry.m_template })
@@ -302,7 +266,7 @@ namespace rt_meshtool::sp {
 		std::vector<std::pair<uint64_t, uint64_t>> ranges;
 		size_t name_bytes = 0;
 		for (size_t i = 0; i < exports; ++i) {
-			const auto entry = objects.read<s_export>();
+			const auto entry = objects.read<s_zen_export>();
 			if (entry.m_size)
 				ranges.emplace_back(entry.m_offset, entry.m_offset + entry.m_size);
 			for (const auto index : { entry.m_outer, entry.m_class, entry.m_super, entry.m_template })

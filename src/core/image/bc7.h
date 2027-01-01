@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stop_token>
 #include <vector>
@@ -10,11 +11,22 @@ namespace rt_meshtool {
 	using bc7_block = std::array<uint8_t, 16>;
 	using rgba_block = std::array<std::array<uint8_t, 4>, 16>; // row by row
 
+	// BC1 to BC5 or BC7 UNORM, tightly packed from the preview level down to 1 x 1
+	struct s_bc_chain {
+		uint32_t m_format = 0, m_width = 0, m_height = 0;
+		std::vector<uint8_t> m_blocks;
+	};
+
+	bool valid_bc_chain(const s_bc_chain& chain) noexcept;
+	bool valid_preview_detail(const s_bc_chain& chain) noexcept;
+
 	// 8 bits for each channel, row by row from the top
 	struct s_image {
 		uint32_t m_width = 0;
 		uint32_t m_height = 0;
 		std::vector<std::array<uint8_t, 4>> m_pixels;
+		std::shared_ptr<const s_bc_chain> m_bc; // reset before changing pixels or sides
+		std::shared_ptr<const s_bc_chain> m_detail; // independent diffuse mips from the same source, for live and saved v3 previews
 	};
 
 	// all eight modes. a reserved block decodes to zeros, as graphics cards do

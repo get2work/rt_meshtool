@@ -210,6 +210,32 @@ TEST(sp_cipher_field_spacing) {
 	CHECK(refused());
 }
 
+// for the window, where nobody sets environment variables
+TEST(sp_cipher_usual_file) {
+	const auto usual = std::filesystem::absolute(work / "usual.txt"), other = std::filesystem::absolute(work / "other.txt");
+	struct s_reset {
+		~s_reset() { sp::use_key_file({}); }
+	} reset;
+	{
+		const c_key_setting unset(nullptr);
+		sp::use_key_file(usual);
+		CHECK(refused()); // not there yet
+		write_rows(usual, sequence(16) + "|" + sequence(32));
+		check_vector(c_archive_cipher(L"sample.utoc", guid));
+		sp::use_key_file(L"usual.txt");
+		CHECK(refused());
+		sp::use_key_file({});
+		CHECK(refused());
+	}
+	sp::use_key_file(usual);
+	write_rows(other, sequence(16) + "|" + std::string(63, '0'));
+	const c_key_setting setting(other.c_str()); // the variable wins, also with a file that is wrong
+	CHECK(refused());
+	write_rows(usual, "damaged");
+	write_rows(other, sequence(16) + "|" + sequence(32));
+	check_vector(c_archive_cipher(L"sample.utoc", guid));
+}
+
 TEST(sp_cipher_missing_and_invalid) {
 	{
 		const c_key_setting unset(nullptr);

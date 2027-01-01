@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.8 (released 2027-01-01)
+
+- Studio opens the library automatically after you choose a valid scripts folder for the selected game. Search the cards, drop a mod anywhere or choose **+ Add model**. Both games now accept `.7z` and `.rar` as well as `.zip`.
+- Live and saved 3D previews use DX11 with a CPU fallback. Vertical mouse orbit is reversed. Supported live rigs offer preview-only arm poses. Studio remembers your view and UI size.
+- Genshin Impact: the game selector distinguishes **Global** and **China**. **Edit** restores the selected model's saved settings. The wardrobe editor opens on the selected preset and lets you adjust each state independently.
+- Genshin Impact: live and saved DX11 previews and conversion can keep more detail from compatible BC7 textures, including non-power-of-two sizes and some shared atlases. **Reconvert older models** or republish the wardrobe to get the sharper textures and saved previews.
+- Silver Palace: preview outfits, convert a rigged `.glb` offline or add a finished set to the library. Check saved models against the installed game files. **Install and Switch remain unavailable** in Studio and on the command line.
+
 ## 0.1.7 (released 2026-12-31)
 
 - Genshin Impact: when a mod's parts match more than one character in the installed game, Mesh Tool now picks the character that covers the most parts instead of the first partial match. Mods whose accessory mesh is shared between characters convert fully to the right character.

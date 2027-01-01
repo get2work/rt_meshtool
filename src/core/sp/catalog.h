@@ -23,6 +23,33 @@ namespace rt_meshtool::sp {
 	*/
 	std::vector<s_mod_mesh> read_mod_meshes(const std::filesystem::path& toc, std::stop_token cancel, uint32_t partition_count = 1);
 
+	/*
+	* @param toc - as in read_mod_meshes.
+	* @brief Virtual paths of all its files, from the index alone. Throws and ends like read_mod_meshes.
+	*/
+	std::vector<std::string> list_mod_files(const std::filesystem::path& toc, std::stop_token cancel);
+
+	/*
+	* @param toc - local .utoc with matching .ucas and placeholder-only .pak, before linking.
+	* @brief As list_mod_files, but requires a single uncompressed partition, a complete index of block-aligned
+	* ASCII .uasset and optional .ubulk paths and matching v4 container package ids. Not a payload check.
+	*/
+	std::vector<std::string> list_install_files(const std::filesystem::path& toc, std::stop_token cancel);
+
+	// the game has readable archives, but none has a requested package
+	class c_missing_package final : public c_data_error {
+	public:
+		c_missing_package() : c_data_error(problem_kind::game_unreadable, "the game lacks a package that the conversion starts from") {}
+	};
+
+	/*
+	* @param root - as in scan_game.
+	* @param packages - like "/Game/Folder/Name".
+	* @brief Whole packages of the game without their streamed data, in the order asked for. Throws c_data_error if one is missing or the newest copy
+	* of it cannot be read, also while the game is updated: what its folder holds then belongs to no version. Cancellation returns an empty list.
+	*/
+	std::vector<byte_buffer> read_packages(const std::filesystem::path& root, std::span<const std::string> packages, std::stop_token cancel);
+
 	struct s_asset {
 		std::string m_path;
 		s_zen_package m_package;

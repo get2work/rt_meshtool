@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+cbuffer camera : register(b0) {
+	float3 center;
+	float scale;
+	float cy, sy, cp, sp;
+	float depth_scale;
+	float2 pan;
+	float edge_width;
+	float arm_angle;
+};
+
+struct s_corner {
+	float4 screen : SV_Position;
+	float3 position : TEXCOORD0;
+	float3 normal : TEXCOORD1;
+	float2 uv : TEXCOORD2;
+};
+
+float3 rotate(float3 v) {
+	float z = v.z * cy - v.x * sy;
+	return float3(v.x * cy + v.z * sy, v.y * cp - z * sp, v.y * sp + z * cp);
+}
+
+s_corner main(float3 position : POSITION, float3 normal : NORMAL, float2 uv : TEXCOORD0, float4 arm : TEXCOORD1) {
+	if (arm_angle != 0 && arm.z > 0) {
+		float s, c;
+		sincos((arm.x > 0 ? 1 : -1) * (arm_angle - arm.w), s, c);
+		float2x2 turn = float2x2(c, -s, s, c);
+		position.xy = lerp(position.xy, arm.xy + mul(turn, position.xy - arm.xy), arm.z);
+		normal.xy = lerp(normal.xy, mul(turn, normal.xy), arm.z);
+	}
+	s_corner result;
+	result.position = rotate(position - center);
+	result.screen = float4(result.position.xy * scale + pan, 0.5 - result.position.z * depth_scale, 1);
+	result.normal = rotate(normal);
+	result.uv = uv;
+	return result;
+}
+
+float4 resolve(uint id : SV_VertexID) : SV_Position {
+	return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+}

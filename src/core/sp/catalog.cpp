@@ -3,16 +3,23 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "core/game/input_file.h"
 #include "core/game/oodle.h"
+#include "core/image/parallel.h"
 #include "core/sp/archive_cipher.h"
+#include "core/sp/pack_container.h"
+#include "core/sp/pack_hash.h"
+#include "core/sp/packages.h"
 #include "core/sp/pak.h"
 
 namespace rt_meshtool::sp {
@@ -107,7 +114,7 @@ namespace rt_meshtool::sp {
 			uint32_t m_chunk;
 		};
 
-		std::vector<s_entry> read_index(byte_view bytes, uint32_t chunks, bool encrypted, const stem_set& stems, std::stop_token cancel) {
+		std::vector<s_entry> read_index(byte_view bytes, uint32_t chunks, bool encrypted, const stem_set& stems, std::stop_token cancel, bool all = false) {
 			c_reader in(bytes);
 			const auto mount = mount_path(read_string(in));
 			const auto directory_count = in.read<uint32_t>();
@@ -150,6 +157,13 @@ namespace rt_meshtool::sp {
 						require_data(file.m_name < names.size() && file.m_chunk < chunks, "invalid IoStore file entry");
 						const auto& name = names[file.m_name];
 						require_data(folder.size() + name.size() <= max_path_bytes, "IoStore filename too long");
+						if (all) {
+							require_data(folder.size() + name.size() <= budget && result.size() < 100'000, "too many files in the IoStore mod");
+							budget -= folder.size() + name.size();
+							result.push_back({ folder + name, file.m_chunk });
+							row = file.m_next;
+							continue;
+						}
 						if (name.size() > 7 && lower(std::string_view(name).substr(name.size() - 7)) == ".uasset") {
 							auto path = folder + name;
 							if (wanted(lower(path), stems)) {
@@ -184,18 +198,21 @@ namespace rt_meshtool::sp {
 		struct s_toc {
 			uint32_t m_chunks, m_blocks, m_block_size, m_partitions;
 			uint64_t m_partition_size, m_block_table, m_index;
-			uint32_t m_index_size;
-			bool m_compressed;
+			uint32_t m_index_size, m_deleted;
+			uint64_t m_container;
+			bool m_compressed, m_encrypted;
+			std::array<uint8_t, 16> m_guid; // of the key
 			std::vector<std::string> m_methods{ "none" };
 		};
 
-		s_toc read_header(const fs::path& path, const c_input_file& file, std::optional<c_archive_cipher>* cipher) {
+		s_toc read_header(const c_input_file& file, bool encrypted_too) {
 			const auto bytes = file.read(0, 144);
 			c_reader in(bytes);
 			const auto magic = in.view(16);
 			require_data(std::string_view(reinterpret_cast<const char*>(magic.data()), magic.size()) == "-==--==--==--==-", "invalid IoStore magic");
-			if (in.read<uint8_t>() != 7)
-				refuse_data("only UE5.4 IoStore version 7 is supported", problem_kind::not_supported);
+			// what other tools write for the same engine. the two differ only with the flag for data on demand, which is refused below
+			if (const auto version = in.read<uint8_t>(); version != 6 && version != 7)
+				refuse_data("only UE5.4 IoStore versions 6 and 7 are supported", problem_kind::not_supported);
 			in.skip(3);
 			require_data(in.read<uint32_t>() == 144, "invalid IoStore header size");
 			s_toc toc{};
@@ -207,11 +224,12 @@ namespace rt_meshtool::sp {
 			toc.m_block_size = in.read<uint32_t>();
 			toc.m_index_size = in.read<uint32_t>();
 			toc.m_partitions = in.read<uint32_t>();
-			in.skip(8);
-			const auto guid = in.view(16);
+			toc.m_container = in.read<uint64_t>();
+			toc.m_guid = in.read<std::array<uint8_t, 16>>();
 			const auto flags = in.read<uint32_t>();
 			toc.m_compressed = (flags & 1) != 0;
-			if ((flags & 2) && !cipher)
+			toc.m_encrypted = (flags & 2) != 0;
+			if (toc.m_encrypted && !encrypted_too)
 				refuse_data("encrypted IoStore mods are not supported", problem_kind::not_supported);
 			if (flags & 4)
 				refuse_data("signed IoStore containers are not supported", problem_kind::not_supported);
@@ -220,6 +238,7 @@ namespace rt_meshtool::sp {
 			const auto seeds = in.read<uint32_t>();
 			toc.m_partition_size = in.read<uint64_t>();
 			const auto overflow = in.read<uint32_t>();
+			toc.m_deleted = in.read<uint32_t>();
 			require_data(toc.m_partition_size && toc.m_partitions && toc.m_partitions <= 4096 && toc.m_block_size && toc.m_block_size <= 0xffffff,
 				"invalid IoStore partition or block size");
 			require_data(toc.m_chunks <= max_rows && seeds <= max_rows && overflow <= toc.m_chunks &&
@@ -236,10 +255,7 @@ namespace rt_meshtool::sp {
 				c_reader name(names.view(width));
 				toc.m_methods.push_back(lower(name.text_to_zero()));
 			}
-			if (flags & 2) {
-				require_data(toc.m_index_size % 16 == 0, "unaligned encrypted IoStore index");
-				cipher->emplace(path, guid);
-			}
+			require_data(!toc.m_encrypted || toc.m_index_size % 16 == 0, "unaligned encrypted IoStore index");
 			return toc;
 		}
 
@@ -251,14 +267,24 @@ namespace rt_meshtool::sp {
 			return path.parent_path() / part;
 		}
 
+		enum class chunk_kind : uint8_t { package = 1, streamed = 2, container = 6 };
+
+		// of a chunk, in bytes
+		struct s_range {
+			uint64_t m_offset = 0, m_size = UINT64_MAX;
+		};
+
 		byte_buffer read_chunk(const fs::path& path, const c_input_file& file, const s_toc& toc, const std::optional<c_archive_cipher>& cipher,
-			uint32_t chunk, size_t& budget, std::stop_token cancel) {
+			uint32_t chunk, size_t& budget, std::stop_token cancel, chunk_kind kind = chunk_kind::package, s_range part = {}) {
 			const auto id = file.read(144 + 12ull * chunk, 12);
-			require_data(id.back() == 1, "the IoStore asset is not an export bundle");
+			require_data(id.back() == static_cast<uint8_t>(kind), "the IoStore asset is not an export bundle");
 			const auto range = file.read(144 + 12ull * toc.m_chunks + 10ull * chunk, 10);
 			c_reader in(range);
-			const auto offset = big40(in);
-			const auto size = big40(in);
+			auto offset = big40(in);
+			auto size = big40(in);
+			require_data(part.m_offset < size || !part.m_offset, "a range goes past its IoStore chunk");
+			offset += part.m_offset;
+			size = std::min(size - part.m_offset, part.m_size);
 			require_data(size && size <= max_package && size <= budget, "invalid or excessive IoStore package size");
 
 			const auto first = offset / toc.m_block_size;
@@ -313,6 +339,18 @@ namespace rt_meshtool::sp {
 			return bytes;
 		}
 
+		// what a wrong key gives is noise, and nobody can tell that from damage
+		template <typename fn>
+		auto unlocked(bool encrypted, const fn& work) {
+			try {
+				return work();
+			} catch (const c_data_error& error) {
+				if (!encrypted || error.kind() != problem_kind::game_unreadable)
+					throw;
+				refuse_data("the archive keys do not fit this version of the game, or one of its archives is damaged");
+			}
+		}
+
 		size_t asset_size(const s_asset& asset) {
 			return sizeof(asset) + asset.m_path.capacity() + zen_metadata_size(asset.m_package);
 		}
@@ -320,12 +358,14 @@ namespace rt_meshtool::sp {
 		std::vector<s_asset> read_store(const fs::path& path, std::stop_token cancel, const stem_set& stems,
 			const asset_map& matches, rank priority) {
 			c_input_file file(path);
+			const auto toc = read_header(file, true);
 			std::optional<c_archive_cipher> cipher;
-			const auto toc = read_header(path, file, &cipher);
+			if (toc.m_encrypted)
+				cipher.emplace(path, toc.m_guid);
 			auto directory = file.read(toc.m_index, toc.m_index_size);
 			if (cipher)
 				cipher->decrypt(directory);
-			auto entries = read_index(directory, toc.m_chunks, cipher.has_value(), stems, cancel);
+			auto entries = unlocked(toc.m_encrypted, [&] { return read_index(directory, toc.m_chunks, toc.m_encrypted, stems, cancel); });
 			std::vector<s_asset> result;
 			size_t budget = size_t{ 2 } << 30;
 			size_t metadata = 0;
@@ -340,10 +380,12 @@ namespace rt_meshtool::sp {
 				if (stems.empty()) {
 					asset.m_package.m_package = std::move(expected);
 				} else {
-					const auto bytes = read_chunk(path, file, toc, cipher, entry.m_chunk, budget, cancel);
+					asset.m_package = unlocked(toc.m_encrypted, [&] {
+						const auto bytes = read_chunk(path, file, toc, cipher, entry.m_chunk, budget, cancel);
+						return cancel.stop_requested() ? s_zen_package{} : read_zen(bytes);
+					});
 					if (cancel.stop_requested())
 						return {};
-					asset.m_package = read_zen(bytes);
 					require_data(lower(asset.m_package.m_package) == lower(expected), "IoStore Zen package name differs from its path");
 				}
 				metadata += asset_size(asset);
@@ -400,7 +442,22 @@ namespace rt_meshtool::sp {
 			return (flags & FILE_ATTRIBUTE_DIRECTORY) != 0;
 		}
 
-		std::vector<s_archive> archives(const fs::path& root, std::stop_token cancel) {
+		// what an update changes: it deletes and makes archives and their folders for a minute and more
+		struct s_changes {
+			std::vector<std::pair<fs::path, fs::file_time_type>> m_times;
+
+			void add(const fs::directory_entry& entry) { m_times.emplace_back(entry.path(), entry.last_write_time()); }
+
+			bool recent() const {
+				constexpr auto quiet = std::chrono::seconds(60);
+				const auto now = fs::file_time_type::clock::now();
+				return std::ranges::any_of(m_times, [&](const auto& each) { return each.second <= now && now - each.second < quiet; });
+			}
+
+			bool operator==(const s_changes&) const = default;
+		};
+
+		std::vector<s_archive> archives(const fs::path& root, std::stop_token cancel, s_changes* changes = nullptr) {
 			require_data(!root.empty(), "missing package root");
 			const auto absolute = fs::absolute(root);
 			const auto drive = absolute.root_path();
@@ -428,9 +485,13 @@ namespace rt_meshtool::sp {
 				}
 				if (!present)
 					continue;
+				if (changes)
+					changes->add(fs::directory_entry(base));
 				for (fs::recursive_directory_iterator it(base), end; it != end; ++it) {
 					if (cancel.stop_requested())
 						return {};
+					if (changes)
+						changes->add(*it);
 					require_data(++visited <= max_rows && it.depth() < 32, "package file tree is too large");
 					const auto& path = it->path();
 					if (directory(path))
@@ -504,24 +565,156 @@ namespace rt_meshtool::sp {
 		}
 	}
 
-	std::vector<s_mod_mesh> read_mod_meshes(const fs::path& toc, std::stop_token cancel, uint32_t partition_count) try {
-		if (cancel.stop_requested())
-			return {};
-		const auto path = local_mod_toc(toc);
-		// Keep parents and files pinned against replacement until the last chunk has been read.
+	// The parents and the .utoc, held against replacement until all is read.
+	static std::vector<mod_handle> pin_mod(const fs::path& path) {
 		std::vector<mod_handle> pinned;
 		auto parent = path.root_path();
 		for (const auto& part : path.parent_path().relative_path()) {
-			if (cancel.stop_requested())
-				return {};
 			if (pinned.size() >= 128 || part.native().find_last_of(L". ") == part.native().size() - 1)
 				refuse_data("invalid IoStore mod folder", problem_kind::not_supported);
 			parent /= part;
 			pinned.push_back(pin_mod_path(parent, true, "missing IoStore mod folder"));
 		}
 		pinned.push_back(pin_mod_path(path, false, "missing IoStore mod .utoc file"));
+		return pinned;
+	}
+
+	// The package store can also redirect or delete packages without directory entries.
+	static void check_store(byte_view bytes, uint64_t container, std::set<uint64_t> packages) {
+		c_reader in(bytes);
+		if (!std::ranges::equal(in.view(4), std::string_view("nCoI")) || in.read<uint32_t>() != 4)
+			refuse_data("unsupported IoStore container header", problem_kind::not_supported);
+		const auto count = packages.size();
+		require_data(in.read<uint64_t>() == container && in.read<uint32_t>() == count, "inconsistent IoStore package store");
+		while (!packages.empty())
+			require_data(packages.erase(in.read<uint64_t>()) == 1, "the IoStore package store differs from its index");
+		const auto size = in.read<uint32_t>();
+		require_data(size >= 16 * count, "incomplete IoStore package store");
+		in.skip(size); // entries and imports, not additional replacements
+		const auto extra = "additional IoStore package tables are not supported";
+		if (in.left() != 32 || std::ranges::any_of(in.view(20), [](uint8_t value) { return value != 0; }))
+			refuse_data(extra, problem_kind::not_supported);
+		in.skip(4); // pakchunk number
+		if (in.read<uint64_t>() != 0)
+			refuse_data(extra, problem_kind::not_supported);
+	}
+
+	// Check the ranges without reading gigabytes of package payloads. The writer starts each chunk on a new block.
+	static void check_ranges(const c_input_file& file, const s_toc& toc, uint64_t data_size, std::stop_token cancel) {
+		require_data(toc.m_blocks && toc.m_blocks <= max_rows && data_size <= toc.m_partition_size, "invalid IoStore mod extent");
+		const auto ranges = file.read(144 + 12ull * toc.m_chunks, 10ull * toc.m_chunks);
+		const auto table = file.read(toc.m_block_table, 12ull * toc.m_blocks);
+		c_reader in(ranges);
+		std::vector<bool> seen(toc.m_blocks);
+		while (in.left()) {
+			const auto offset = big40(in);
+			auto size = big40(in);
+			if (offset % toc.m_block_size)
+				refuse_data("only block-aligned IoStore chunks are supported", problem_kind::not_supported);
+			require_data(size != 0, "empty IoStore mod chunk");
+			for (auto row = offset / toc.m_block_size; size; ++row) {
+				if (cancel.stop_requested())
+					return;
+				require_data(row < toc.m_blocks && !seen[row], "invalid or overlapping IoStore mod chunks");
+				seen[row] = true;
+				c_reader block(table, 12 * row);
+				const auto stored = block.read<uint64_t>();
+				const auto count = std::min<uint64_t>(size, toc.m_block_size);
+				require_data((stored >> 40) == count && block.read<uint32_t>() == count && (stored & 0xffffffffffull) + count <= data_size,
+					"invalid or incomplete IoStore mod block");
+				size -= count;
+			}
+		}
+		require_data(std::find(seen.begin(), seen.end(), false) == seen.end(), "unclaimed IoStore mod blocks");
+	}
+
+	static void check_install_files(const fs::path& path, const c_input_file& file, const s_toc& toc,
+		std::span<const s_entry> entries, std::stop_token cancel) {
+		if (toc.m_partitions != 1 || toc.m_compressed || toc.m_deleted)
+			refuse_data("only single-part, uncompressed IoStore sets without deletions can be installed", problem_kind::not_supported);
+		const auto pak_path = fs::path(path).replace_extension(L".pak");
+		const auto pinned_pak = pin_mod_path(pak_path, false, "missing IoStore mod .pak file");
+		const c_input_file pak(pak_path);
+		const auto expected = empty_companion_pak();
+		if (pak.size() != expected.size() || !std::ranges::equal(pak.read(0, expected.size()), expected))
+			refuse_data("only the standard placeholder companion .pak is supported", problem_kind::not_supported);
+
+		require_data(!entries.empty() && entries.size() + 1 == toc.m_chunks, "incomplete IoStore mod index");
+		const auto ids = file.read(144, 12ull * toc.m_chunks);
+		std::vector<bool> seen(toc.m_chunks);
+		std::set<uint64_t> packages, streamed;
+		for (const auto& entry : entries) {
+			if (cancel.stop_requested())
+				return;
+			require_data(!seen[entry.m_chunk], "two IoStore files use one chunk");
+			seen[entry.m_chunk] = true;
+			const auto name = lower(entry.m_path);
+			const auto dot = name.rfind('.');
+			if (!name.starts_with("silverpalace/content/") || (!name.ends_with(".uasset") && !name.ends_with(".ubulk")) ||
+				dot <= name.rfind('/') + 1 || name.find_first_of(". ") != dot || std::ranges::any_of(name, [](unsigned char c) { return c >= 127; }))
+				refuse_data("expected a Silver Palace .uasset or .ubulk with a valid Zen package name", problem_kind::not_supported);
+			const auto id = package_id("/Game/" + name.substr(content.size(), dot - content.size()));
+			const bool bulk = name.ends_with(".ubulk");
+			const auto kind = bulk ? chunk_kind::streamed : chunk_kind::package;
+			c_reader chunk(ids, 12ull * entry.m_chunk);
+			require_data(chunk.read<uint64_t>() == id && chunk.read<uint32_t>() == (static_cast<uint32_t>(kind) << 24),
+				"an IoStore chunk id differs from its path");
+			require_data((bulk ? streamed : packages).insert(id).second, "duplicate IoStore mod chunk id");
+		}
+		require_data(std::ranges::includes(packages, streamed), "IoStore bulk data has no package");
+		const auto header = static_cast<uint32_t>(std::find(seen.begin(), seen.end(), false) - seen.begin());
+		c_reader chunk(ids, 12ull * header);
+		require_data(chunk.read<uint64_t>() == toc.m_container && chunk.read<uint32_t>() == (static_cast<uint32_t>(chunk_kind::container) << 24),
+			"expected only the IoStore container header outside the directory");
+		const auto data = partition_path(path, 0);
+		const auto pinned_data = pin_mod_path(data, false, "missing IoStore mod .ucas file");
+		check_ranges(file, toc, c_input_file(data).size(), cancel);
+		if (cancel.stop_requested())
+			return;
+		size_t budget = 4 << 20;
+		const auto bytes = read_chunk(path, file, toc, {}, header, budget, cancel, chunk_kind::container);
+		if (!cancel.stop_requested())
+			check_store(bytes, toc.m_container, std::move(packages));
+	}
+
+	static std::vector<std::string> mod_files(const fs::path& toc, std::stop_token cancel, bool install) try {
+		if (cancel.stop_requested())
+			return {};
+		const auto path = local_mod_toc(toc);
+		const auto pinned = pin_mod(path);
+		const c_input_file file(path);
+		const auto header = read_header(file, false);
+		auto entries = read_index(file.read(header.m_index, header.m_index_size), header.m_chunks, false, {}, cancel, true);
+		if (install && !cancel.stop_requested())
+			check_install_files(path, file, header, entries, cancel);
+		std::vector<std::string> files;
+		files.reserve(entries.size());
+		for (auto& entry : entries)
+			files.push_back(std::move(entry.m_path));
+		return cancel.stop_requested() ? std::vector<std::string>{} : files;
+	} catch (const fs::filesystem_error&) {
+		refuse_data("cannot access IoStore mod files", problem_kind::no_access);
+	} catch (const c_data_error& error) {
+		if (error.kind() == problem_kind::game_unreadable)
+			refuse_data(error.what(), problem_kind::file_damaged);
+		throw;
+	}
+
+	std::vector<std::string> list_mod_files(const fs::path& toc, std::stop_token cancel) {
+		return mod_files(toc, cancel, false);
+	}
+
+	std::vector<std::string> list_install_files(const fs::path& toc, std::stop_token cancel) {
+		return mod_files(toc, cancel, true);
+	}
+
+	std::vector<s_mod_mesh> read_mod_meshes(const fs::path& toc, std::stop_token cancel, uint32_t partition_count) try {
+		if (cancel.stop_requested())
+			return {};
+		const auto path = local_mod_toc(toc);
+		auto pinned = pin_mod(path);
 		c_input_file file(path);
-		const auto header = read_header(path, file, nullptr);
+		const auto header = read_header(file, false);
 		if (partition_count < header.m_partitions)
 			refuse_data("missing IoStore mod .ucas partition", problem_kind::file_missing);
 		if (partition_count != header.m_partitions)
@@ -563,6 +756,193 @@ namespace rt_meshtool::sp {
 		if (error.kind() == problem_kind::game_unreadable)
 			refuse_data(error.what(), problem_kind::file_damaged);
 		throw;
+	}
+
+	static std::vector<byte_buffer> read_packages(const std::vector<s_archive>& sources, std::span<const std::string> packages, std::stop_token cancel) {
+		using chunk_id = std::array<uint8_t, 12>;
+		struct s_found {
+			byte_buffer m_bytes;
+			rank m_rank;
+			bool m_read = false;
+		};
+		std::map<chunk_id, s_found> wanted;
+		const auto id_of = [](const std::string& package) {
+			chunk_id id{};
+			const uint64_t hash = package_id(package);
+			std::memcpy(id.data(), &hash, sizeof(hash));
+			id.back() = 1;
+			return id;
+		};
+		for (const auto& package : packages)
+			wanted[id_of(package)];
+
+		// the newest first. the ids are not encrypted, so a newer copy that no key opens is seen and not passed over
+		size_t left = wanted.size(), budget = size_t{ 1 } << 30;
+		for (const auto& source : sources) {
+			if (cancel.stop_requested())
+				return {};
+			if (source.m_pak)
+				continue;
+			if (!left && std::ranges::all_of(wanted, [&](const auto& each) { return each.second.m_rank > source.m_rank; }))
+				break;
+			plain_file(source.m_path);
+			c_input_file file(source.m_path);
+			const auto toc = read_header(file, true);
+			const auto ids = file.read(144, sizeof(chunk_id) * toc.m_chunks);
+			c_reader in(ids);
+			for (uint32_t i = 0; i < toc.m_chunks; ++i) {
+				const auto place = wanted.find(in.read<chunk_id>());
+				if (place == wanted.end())
+					continue;
+				auto& found = place->second;
+				if (found.m_read) {
+					require_data(found.m_rank != source.m_rank, "a package of the game is there twice with the same priority");
+					continue;
+				}
+				std::optional<c_archive_cipher> cipher;
+				if (toc.m_encrypted)
+					cipher.emplace(source.m_path, toc.m_guid);
+				auto bytes = unlocked(toc.m_encrypted, [&] {
+					auto read = read_chunk(source.m_path, file, toc, cipher, i, budget, cancel);
+					if (!cancel.stop_requested())
+						read_zen(read);
+					return read;
+				});
+				found = { std::move(bytes), source.m_rank, true };
+				if (cancel.stop_requested())
+					return {};
+				--left;
+			}
+		}
+		if (cancel.stop_requested())
+			return {};
+		if (left && std::ranges::any_of(sources, [](const s_archive& source) { return !source.m_pak; }))
+			throw c_missing_package{};
+		require_data(!left, "the game has no package archives");
+		std::vector<byte_buffer> result;
+		for (const auto& package : packages) {
+			result.push_back(wanted.at(id_of(package)).m_bytes);
+			require_data(read_zen(result.back()).m_package == package, "a package of the game has another name than its id says");
+		}
+		return result;
+	}
+
+	std::vector<byte_buffer> read_packages(const fs::path& root, std::span<const std::string> packages, std::stop_token cancel) {
+		constexpr auto updating = "the game is being updated or was a minute ago, try again when that is finished";
+		s_changes before;
+		const auto changed = [&] {
+			s_changes now;
+			archives(root, cancel, &now);
+			return !cancel.stop_requested() && now != before;
+		};
+		try {
+			const auto sources = archives(root, cancel, &before);
+			require_data(!before.recent(), updating);
+			std::vector<byte_buffer> result;
+			try {
+				result = read_packages(sources, packages, cancel);
+			} catch (const c_data_error&) { // a file that was there a moment ago
+				require_data(!changed(), updating);
+				throw;
+			}
+			require_data(!changed(), updating); // else a part could be older than the rest
+			return cancel.stop_requested() ? std::vector<byte_buffer>{} : result;
+		} catch (const fs::filesystem_error&) {
+			refuse_data("the game's archives cannot be listed. If it is being updated, try again when that is finished");
+		}
+	}
+
+	struct c_packages::s_index {
+		struct s_store {
+			fs::path m_path;
+			s_toc m_toc;
+		};
+		struct s_row {
+			uint64_t m_id;
+			uint32_t m_chunk;
+			uint16_t m_store; // the first one wins
+			chunk_kind m_kind;
+
+			bool operator<(const s_row& other) const { return std::tie(m_id, m_kind, m_store) < std::tie(other.m_id, other.m_kind, other.m_store); }
+		};
+		std::vector<s_store> m_stores;
+		std::vector<s_row> m_rows; // sorted
+
+		const s_row* find(std::string_view package, chunk_kind kind) const {
+			const auto id = package_id(package);
+			const auto row = std::lower_bound(m_rows.begin(), m_rows.end(), s_row{ id, 0, 0, kind });
+			return row != m_rows.end() && row->m_id == id && row->m_kind == kind ? &*row : nullptr;
+		}
+	};
+
+	c_packages::c_packages(std::span<const fs::path> mods, const fs::path& game, std::stop_token cancel) : m_index(std::make_unique<s_index>()) {
+		auto& stores = m_index->m_stores;
+		for (const auto& mod : mods)
+			stores.push_back({ local_mod_toc(mod), {} });
+		const size_t own = stores.size();
+		try {
+			if (!game.empty())
+				for (const auto& source : archives(game, cancel))
+					if (!source.m_pak)
+						stores.push_back({ source.m_path, {} });
+		} catch (const fs::filesystem_error&) {
+			refuse_data("the game's archives cannot be listed. If it is being updated, try again when that is finished");
+		}
+		require_data(stores.size() <= UINT16_MAX, "too many package archives");
+
+		std::vector<std::vector<s_index::s_row>> found(stores.size());
+		constexpr uint32_t threads = 8; // they wait for the drive most of the time
+		in_parallel(stores.size(), threads, cancel, [&](size_t i) {
+			try {
+				auto& [path, toc] = stores[i];
+				plain_file(path);
+				c_input_file file(path);
+				toc = read_header(file, i >= own);
+				const auto ids = file.read(144, size_t{ 12 } * toc.m_chunks);
+				c_reader in(ids);
+				for (uint32_t chunk = 0; chunk < toc.m_chunks; ++chunk) {
+					const auto id = in.read<uint64_t>();
+					const auto number = in.read<uint32_t>(); // of several streamed files and, in the last byte, the kind
+					const auto kind = static_cast<chunk_kind>(number >> 24);
+					if ((kind == chunk_kind::package || kind == chunk_kind::streamed) && !(number & 0xffffff))
+						found[i].push_back({ id, chunk, static_cast<uint16_t>(i), kind });
+				}
+			} catch (const c_data_error&) {
+				found[i].clear(); // as if it was not there, only a picture depends on it
+			}
+		});
+		auto& rows = m_index->m_rows;
+		size_t count = 0;
+		for (const auto& each : found)
+			count += each.size();
+		rows.reserve(count);
+		for (auto& each : found)
+			rows.insert(rows.end(), each.begin(), each.end());
+		std::sort(rows.begin(), rows.end());
+	}
+
+	c_packages::~c_packages() = default;
+
+	bool c_packages::has(std::string_view package) const { return m_index->find(package, chunk_kind::package) != nullptr; }
+
+	static byte_buffer read_row(const c_packages::s_index& index, const c_packages::s_index::s_row* row, s_range part, std::stop_token cancel) {
+		if (!row)
+			refuse_data("a package is in none of the archives", problem_kind::file_missing);
+		const auto& [path, toc] = index.m_stores[row->m_store];
+		std::optional<c_archive_cipher> cipher;
+		if (toc.m_encrypted)
+			cipher.emplace(path, toc.m_guid);
+		const c_input_file file(path);
+		size_t budget = max_package;
+		return read_chunk(path, file, toc, cipher, row->m_chunk, budget, cancel, row->m_kind, part);
+	}
+
+	byte_buffer c_packages::read(std::string_view package, std::stop_token cancel) const {
+		return read_row(*m_index, m_index->find(package, chunk_kind::package), {}, cancel);
+	}
+
+	byte_buffer c_packages::read_streamed(std::string_view package, uint64_t offset, uint64_t size, std::stop_token cancel) const {
+		return read_row(*m_index, m_index->find(package, chunk_kind::streamed), { offset, size }, cancel);
 	}
 
 	std::vector<s_asset> scan_game(const std::filesystem::path& root, std::stop_token cancel,

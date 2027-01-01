@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -18,12 +19,20 @@ namespace rt_meshtool {
 		bool operator==(const s_reference&) const = default;
 	};
 
+	struct s_arm_rig {
+		std::array<uint16_t, 2> m_shoulders{}, m_elbows{}, m_wrists{}; // indices in the renderer's bone list
+		std::vector<uint8_t> m_sides; // one per bone: 0 for the body, 1 or 2 for an arm. empty: unsupported
+		bool m_partial = false; // the palette reaches Body's arms but omits joints
+		std::optional<std::array<std::array<float, 4>, 2>> m_body_rest;
+	};
+
 	// something that is drawn with a skeleton
 	struct s_renderer {
 		std::string m_name; // of its object, like "Body"
 		s_reference m_mesh;
 		std::vector<s_reference> m_materials; // one for each sub-mesh
 		bool m_shown = false;                 // false: it waits for an effect or a skill
+		s_arm_rig m_arm_rig;
 	};
 
 	struct s_prefab {
@@ -36,6 +45,7 @@ namespace rt_meshtool {
 		const s_renderer* find(std::string_view name) const; // nullptr: there is none
 	};
 
+	std::vector<s_renderer> read_renderers(const s_serialized_file& file);
 	s_prefab read_prefab(const c_game& game, uint32_t bundle); // throws c_data_error
 
 	/*

@@ -3,6 +3,7 @@
 
 #include <Windows.h>
 #include <initializer_list>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -64,6 +65,16 @@ namespace rt_meshtool {
 		return true;
 	}
 
+	// below the scripts folder. rt_sp has to be there, the rest is made
+	static constexpr const wchar_t* sp_models[] = { L"rt_sp", L"assets", L"models" };
+
+	static bool is_sp_models(fs::path folder) {
+		for (size_t i = std::size(sp_models); i-- > 0; folder = folder.parent_path())
+			if (_wcsicmp(folder.filename().c_str(), sp_models[i]) != 0)
+				return false;
+		return true;
+	}
+
 	bool is_sp_output(const fs::path& path, const fs::path& game) {
 		const auto state = check_directory(path);
 		if (state != folder_state::good && state != folder_state::gone)
@@ -72,10 +83,10 @@ namespace rt_meshtool {
 		for (auto folder = path; folder != folder.root_path(); folder = folder.parent_path()) {
 			if (_wcsicmp(folder.filename().c_str(), L"rt_genshin") == 0)
 				return false;
-			if (_wcsicmp(folder.filename().c_str(), L"models") == 0 && _wcsicmp(folder.parent_path().filename().c_str(), L"rt_sp") == 0)
+			if (is_sp_models(folder))
 				models = folder;
 		}
-		if (models.empty() || check_directory(models.parent_path()) != folder_state::good)
+		if (models.empty() || check_directory(models.parent_path().parent_path()) != folder_state::good)
 			return false;
 		if (game.empty())
 			return true;
@@ -138,9 +149,16 @@ namespace rt_meshtool {
 	}
 
 	fs::path models_folder(const fs::path& scripts, game_id id) {
-		if (id == game_id::silver_palace)
-			return scripts / "rt_sp" / "models";
-		return scripts / "rt_genshin" / "models";
+		if (id != game_id::silver_palace)
+			return models_folder(scripts);
+		auto folder = scripts;
+		for (const auto* const part : sp_models)
+			folder /= part;
+		return folder;
+	}
+
+	fs::path earlier_models_folder(const fs::path& scripts) {
+		return scripts / sp_models[0] / "models";
 	}
 
 	// the rights of a folder do not tell everything: windows security can refuse single programs
@@ -175,7 +193,7 @@ namespace rt_meshtool {
 		const auto target = models.is_absolute() ? models : fs::absolute(models, error);
 		if (error)
 			return { *found, folder_state::no_access };
-		const auto title = check_directory(target.parent_path());
+		const auto title = check_directory(id == game_id::silver_palace ? target.parent_path().parent_path() : target.parent_path());
 		if (title != folder_state::good)
 			return { *found, title == folder_state::gone ? folder_state::wrong : title };
 		if (id == game_id::silver_palace && !is_sp_output(target, {}))
@@ -186,7 +204,7 @@ namespace rt_meshtool {
 					return { *found, folder_state::no_access };
 		}
 		if (check_directory(target) == folder_state::gone)
-			fs::create_directory(target, error);
+			fs::create_directories(target, error);
 		const bool writable = !error && check_directory(target) == folder_state::good && can_write(target);
 		return { *found, writable ? folder_state::good : folder_state::no_access };
 	}

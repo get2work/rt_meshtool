@@ -19,9 +19,11 @@ void c_page::draw_dialogs() {
 	if (status.m_ask_replace && m_open != dialog::replace)
 		m_wanted = dialog::replace;
 
-	static constexpr const char* keys[] = { "", "about", "replace", "remove", "close", "source", "remove preset", "publish", "discard", "discard draft" };
+	static constexpr const char* keys[] = { "", "about", "replace", "remove", "close", "source", "remove preset", "publish", "discard", "discard draft", "uninstall all" };
 	if (m_wanted != dialog::none && m_open == dialog::none) {
 		m_open = std::exchange(m_wanted, dialog::none);
+		if (m_open == dialog::remove)
+			m_pending_installation = installation_revision();
 		m_ui->open_popup(keys[static_cast<size_t>(m_open)]);
 	}
 	if (m_open == dialog::none)
@@ -29,7 +31,7 @@ void c_page::draw_dialogs() {
 
 	s_ui_popup_desc desc;
 	desc.m_modal = true;
-	const float wide = m_open == dialog::about ? 680.f : question_width;
+	const float wide = m_open == dialog::about ? 680.f : (std::max)(question_width, m_widgets->scaled(question_width));
 	desc.m_width = (std::min)(wide, m_ui->renderer().target_size().m_x - 32.f);
 	const auto padding = m_ui->override_metric(&s_ui_metrics::m_panel_padding, 16.f);
 	const auto popup = m_ui->popup(keys[static_cast<size_t>(m_open)], desc);
@@ -50,6 +52,17 @@ void c_page::draw_dialogs() {
 			m_ui->close_popup();
 		draw_question("\"" + m_form->m_name + "\" already exists. Replace it?", "Cancel", "Replace", action::keep, { action::replace });
 		break;
+	case dialog::uninstall_all: {
+		if (!silver_palace() || status.m_game_state != game_state::found || status.locked() || status.m_ask_replace || status.m_managing || status.m_refreshing_models ||
+			installation_revision() != m_pending_installation) {
+			m_ui->close_popup();
+			break;
+		}
+		const auto off = m_ui->disabled(!m_focused || m_covered);
+		draw_question("Remove all model files placed by Mesh Tool in the game folder? Your library stays intact.",
+			"Cancel", "Remove all", action::none, { action::uninstall_all }, true);
+		break;
+	}
 	case dialog::source:
 	case dialog::remove: {
 		// the list can have changed meanwhile
@@ -62,7 +75,17 @@ void c_page::draw_dialogs() {
 		int index = static_cast<int>(model - models.begin());
 		const auto& manifest = model->m_model.m_manifest;
 		if (was == dialog::remove) {
-			draw_question("Remove \"" + manifest.m_name + "\"? Your mod file stays.", "Cancel", "Remove", action::none, { action::remove, index });
+			const bool sp_model = manifest.m_game_id == game_id::silver_palace;
+			if (status.locked() || status.m_ask_replace || status.m_managing || status.m_refreshing_models || sp_model != silver_palace() ||
+				(sp_model && (status.m_game_state != game_state::found || installation_revision() != m_pending_installation))) {
+				m_ui->close_popup();
+				break;
+			}
+			const auto off = m_ui->disabled(!m_focused || m_covered);
+			const auto detail = !sp_model ? " Your source mod stays." : model->m_install.m_can_remove ?
+				" Mesh Tool will remove its files from the game folder first." : "";
+			draw_question("Delete \"" + manifest.m_name + "\" from the library?" + detail,
+				"Cancel", "Delete from library", action::none, { action::remove, index }, true);
 			break;
 		}
 		if (status.locked() || status.m_ask_replace || !m_game || silver_palace() || manifest.m_game_id != game_id::genshin) {
@@ -74,27 +97,28 @@ void c_page::draw_dialogs() {
 		const auto group = std::find_if(groups.begin(), groups.end(), [&](const s_model_group& item) {
 			return std::find(item.m_indices.begin(), item.m_indices.end(), index) != item.m_indices.end();
 		});
-		if (grouped != (group != groups.end()) || (grouped && (group->m_id != m_pending_group || group->m_indices.front() != index))) {
+		if (grouped != (group != groups.end()) || (grouped && (group->m_id != m_pending_group || (!m_pending_member && group->m_indices.front() != index)))) {
 			m_ui->close_popup();
 			break;
 		}
+		const int member = grouped && m_pending_member ? index : -1;
 		if (grouped)
 			index = static_cast<int>(group - groups.begin());
 		s_ui_label_desc question;
 		question.m_wrap = true;
-		m_widgets->label("To edit \"" + (grouped ? group->m_name : manifest.m_name) + "\", choose the original mod ZIP or folder.", question);
+		m_widgets->label("To edit \"" + (grouped ? group->m_name : manifest.m_name) + "\", choose the original mod archive or folder.", question);
 		m_ui->space(8.f);
 		const auto off = m_ui->disabled(!m_focused || m_covered);
 		const auto row = m_ui->row("answers", { s_ui_track::flex(), s_ui_track::content(84.f), s_ui_track::content(84.f), s_ui_track::content(100.f) });
 		m_ui->space(0.f);
 		if (button("cancel", "Cancel", action::none))
 			m_ui->close_popup();
-		if (button("folder", "Folder", action::none)) {
-			answer(grouped ? action::edit_group_folder : action::edit_model_folder, index);
+		if (button("folder", "Mod folder", action::none)) {
+			answer(grouped ? action::edit_group_folder : action::edit_model_folder, index, member);
 			m_ui->close_popup();
 		}
-		if (button("zip", "Choose ZIP", action::none, true)) {
-			answer(grouped ? action::edit_group_zip : action::edit_model_zip, index);
+		if (button("zip", "Choose archive", action::none, true)) {
+			answer(grouped ? action::edit_group_zip : action::edit_model_zip, index, member);
 			m_ui->close_popup();
 		}
 		break;
@@ -166,7 +190,7 @@ void c_page::draw_question(const std::string& text, const char* no, const char* 
 
 void c_page::draw_about() {
 	m_ui->tabs("tabs", m_about_tab, { "About", "Licence", "Credits" });
-	const float height = std::clamp(m_ui->renderer().target_size().m_y - 200.f, 120.f, 340.f);
+	const float height = std::clamp(m_ui->renderer().target_size().m_y - 100.f - m_ui->metrics().m_tab_bar - control_pitch(), 120.f, 340.f);
 	if (const auto area = m_ui->scroll_area(m_about_tab, height)) {
 		s_ui_label_desc text, small_text;
 		text.m_wrap = small_text.m_wrap = true;
@@ -176,10 +200,10 @@ void c_page::draw_about() {
 			s_ui_label_desc title;
 			title.m_semibold = true;
 			m_ui->label("rt_meshtool " + std::string(version()) + (commit().empty() ? "" : ", " + std::string(commit())), title);
-			m_ui->label("Converts Genshin Impact character mods into models for your scripts. For Silver Palace, inspect Zen (.uasset), GLB or FBX files offline. For packaged mods, choose a folder or ZIP with matching .utoc and .ucas files. A matching .pak is optional. Cooked mesh previews require supported, self-contained LOD0 data stored inline.", text);
+			m_ui->label("Converts Genshin Impact character mods and rigged Silver Palace .glb models. Add finished Silver Palace sets directly, or preview .uasset and .fbx files. Open a folder or a .zip, .7z or .rar archive.", text);
 			m_ui->label("Source: https://github.com/get2work/rt_meshtool", text);
 			m_ui->label("GPL-3.0, no warranty. You may use, share and change this program under the terms of that licence.", text);
-			m_ui->label("Game files and source mods are read only. This app has no Silver Palace converter or game loader.", text);
+			m_ui->label(sp_unproven_text, text);
 			m_ui->label("Not affiliated with HoYoverse.", text);
 		} else if (m_about_tab == 1) {
 			m_ui->label(text_resource(resource_licence), small_text);

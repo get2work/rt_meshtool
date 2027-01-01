@@ -50,15 +50,28 @@ namespace rt_meshtool {
 	*/
 	void drop_work_folder(const std::filesystem::path& work);
 
+	// Only a verified Silver Palace set or an empty work directory. Leave unknown files alone.
+	void drop_sp_work_folder(const std::filesystem::path& work);
+
 	/*
 	* @param work - a complete model from make_work_folder. It stays where it is unless the result is done.
+	* @param replace - if false, leave both folders intact when the place is taken.
 	* @brief Moves it to its place. A model that is there already is only removed after that worked.
 	*/
-	store_result place_model(const std::filesystem::path& models, const std::filesystem::path& work, const std::filesystem::path& place, std::chrono::milliseconds patience = usual_patience, game_id id = game_id::genshin);
+	store_result place_model(const std::filesystem::path& models, const std::filesystem::path& work, const std::filesystem::path& place, std::chrono::milliseconds patience = usual_patience, game_id id = game_id::genshin, bool replace = true);
 
 	/*
 	* @brief Clears up after a program that was ended in the middle: puts a model back that was about to be replaced, or removes it if
-	* the new one is there, and drops identified work folders of this title older than a day.
+	* the new one is there, and drops work folders of this title: identified ones older than a day, and those without a manifest in which
+	* only Genshin model files lie (Genshin only). Does nothing while another program writes models.
 	*/
 	void tidy_models(const std::filesystem::path& models, game_id id = game_id::genshin);
+
+	/*
+	* @param old - where an earlier version put them, on the same drive.
+	* @brief Moves the complete models of this title from there to models. One stays if its place is taken, if it is open, or if anything that
+	* its manifest does not name lies with it. Other files are not touched, and old goes only when it is empty.
+	* @return How many of this title are still there.
+	*/
+	size_t move_models(const std::filesystem::path& old, const std::filesystem::path& models, game_id id);
 }

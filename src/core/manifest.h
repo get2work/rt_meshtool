@@ -38,14 +38,20 @@ namespace rt_meshtool {
 
 	/*
 	* @brief One part of a Silver Palace converted model: a named piece of the character (a mesh, a texture set, ...).
-	* Its artifact is one of m_files, which carries the bytes and the sha256. A later backend maps these parts onto
-	* the game's containers and chunks; until then a part only describes what there is and where the game expects it.
+	* Its artifact is one of m_files, which carries the bytes and the sha256. A converted body is a container: m_file is its .utoc,
+	* and the .ucas and .pak with the same name belong to it. Textures and materials are in it too and are not listed.
 	*/
 	struct s_manifest_part {
 		std::string m_name;       // a-z, 0-9 and _ only, unique within the manifest
 		std::string m_file;       // the name of the artifact in m_files, unique within the parts
 		std::string m_asset_path; // the virtual path of the asset in the game: plain names with '/' between them
 		std::string m_skeleton;   // optional: the skeleton this part binds to, a-z, 0-9 and _
+	};
+
+	struct s_package_dependency {
+		std::string m_package; // /Game/... without an extension
+		std::string m_sha256;  // original package bytes, unknown for finished imports
+		bool m_replaced = false;
 	};
 
 	/*
@@ -63,8 +69,10 @@ namespace rt_meshtool {
 	* { "format": 4, "app": "0.2.0", "name": "To show", "game": { "id": "silver_palace", "version": "0.8.1", "build_fingerprint": ".." },
 	*   "character": { "id": "abc", "name": "Abc", "outfit_id": "default", "outfit": "Default" },
 	*   "variants": [ { "name": "Jacket", "option": "On" } ],
-	*   "files": [ { "name": "model.blk", "bytes": 1, "sha256": ".." } ],
-	*   "parts": [ { "name": "body", "file": "model.blk", "asset_path": "Characters/abc/Body.uasset", "skeleton": "abc_skel" } ] }
+	*   "files": [ { "name": "abc_99_P.utoc", "bytes": 1, "sha256": ".." }, .. ],
+	*   "parts": [ { "name": "c_body01", "file": "abc_99_P.utoc", "asset_path": "SilverPalace/Content/Abc/Body.uasset", "skeleton": "abc_skel" } ] }
+	* New conversions also list packages: { "package": "/Game/Abc/Body", "sha256": "..", "replaced": true }.
+	* With finished: true, the list names replacements only, with empty hashes. The build identifies the import, not compatibility.
 	* A manifest of one game never parses as the other's: the format and the game id must agree.
 	*/
 	struct s_manifest {
@@ -82,6 +90,8 @@ namespace rt_meshtool {
 		std::vector<s_manifest_file> m_files; // all but the manifest itself
 		std::vector<s_manifest_bundle> m_bundles; // genshin only
 		std::vector<s_manifest_part> m_parts;     // silver_palace only
+		std::vector<s_package_dependency> m_packages; // silver_palace only
+		bool m_finished = false; // imported without conversion
 	};
 
 	bool is_id(std::string_view text);         // a-z, 0-9 and _ only, not empty
